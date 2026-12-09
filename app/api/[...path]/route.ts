@@ -606,6 +606,8 @@ async function classRollApi(access: CenterAccess, method: string, body: Body, ur
 }
 
 async function booksApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  const buyerNameColumn=await row("SHOW COLUMNS FROM book_sales LIKE 'buyer_name'");
+  if(!buyerNameColumn)await execute("ALTER TABLE book_sales ADD COLUMN buyer_name VARCHAR(255) NULL");
   if (method === "GET") {
     if (!hasPermission(access,"books.view")) return fail("Bạn không có quyền xem kho sách.",403);
     await execute("CREATE TABLE IF NOT EXISTS book_receipts (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, book_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, unit_cost BIGINT NOT NULL DEFAULT 0, received_on DATE NOT NULL, note VARCHAR(500) NOT NULL DEFAULT '', received_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY book_date (book_id, received_on))");
@@ -621,7 +623,7 @@ async function booksApi(access: CenterAccess, method: string, body: Body, url: U
       const end=new Date(Date.UTC(year,mon,1)).toISOString().slice(0,10);
       monthly=await rows("SELECT b.id,b.title,b.code,(COALESCE(rb.qty,0)-COALESCE(sb.qty,0)) AS opening,COALESCE(ri.qty,0) AS inbound,COALESCE(so.qty,0) AS outbound FROM center_books b LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_receipts WHERE received_on < ? GROUP BY book_id) rb ON rb.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_sales WHERE sold_at < ? GROUP BY book_id) sb ON sb.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_receipts WHERE received_on >= ? AND received_on < ? GROUP BY book_id) ri ON ri.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_sales WHERE sold_at >= ? AND sold_at < ? GROUP BY book_id) so ON so.book_id=b.id HAVING opening<>0 OR inbound<>0 OR outbound<>0 ORDER BY b.title",[start,start,start,end,start,end]);
     }
-    return json({books:await rows("SELECT id,title,code,publisher,stock,cost_price AS costPrice,sale_price AS salePrice,status FROM center_books ORDER BY title"),sales:await rows("SELECT s.id,s.book_id AS bookId,b.title,s.student_id AS studentId,st.full_name AS studentName,s.quantity,s.unit_price AS unitPrice,s.sold_by AS soldBy,s.sold_at AS soldAt FROM book_sales s JOIN center_books b ON b.id=s.book_id LEFT JOIN students st ON st.id=s.student_id ORDER BY s.id DESC LIMIT 250"),receipts:await rows("SELECT r.id,r.book_id AS bookId,b.title,r.quantity,r.unit_cost AS unitCost,r.received_on AS receivedOn,r.received_by AS receivedBy FROM book_receipts r JOIN center_books b ON b.id=r.book_id ORDER BY r.received_on DESC, r.id DESC LIMIT 100"),monthly});
+    return json({books:await rows("SELECT id,title,code,publisher,stock,cost_price AS costPrice,sale_price AS salePrice,status FROM center_books ORDER BY title"),sales:await rows("SELECT s.id,s.book_id AS bookId,b.title,s.student_id AS studentId,COALESCE(NULLIF(s.buyer_name,''),st.full_name) AS buyerName,s.quantity,s.unit_price AS unitPrice,s.sold_by AS soldBy,s.sold_at AS soldAt FROM book_sales s JOIN center_books b ON b.id=s.book_id LEFT JOIN students st ON st.id=s.student_id ORDER BY s.id DESC LIMIT 250"),receipts:await rows("SELECT r.id,r.book_id AS bookId,b.title,r.quantity,r.unit_cost AS unitCost,r.received_on AS receivedOn,r.received_by AS receivedBy FROM book_receipts r JOIN center_books b ON b.id=r.book_id ORDER BY r.received_on DESC, r.id DESC LIMIT 100"),monthly});
   }
   await execute("CREATE TABLE IF NOT EXISTS book_receipts (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, book_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, unit_cost BIGINT NOT NULL DEFAULT 0, received_on DATE NOT NULL, note VARCHAR(500) NOT NULL DEFAULT '', received_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY book_date (book_id, received_on))");
   const hasCost=await row("SHOW COLUMNS FROM book_receipts LIKE 'unit_cost'");
@@ -641,16 +643,18 @@ async function booksApi(access: CenterAccess, method: string, body: Body, url: U
     return json({ok:true},201);
   }
   if (method === "POST" && body.action === "sell") {
-    const bookId=num(body.bookId), quantity=num(body.quantity), unitPrice=num(body.unitPrice), studentId=num(body.studentId)||null;
+    const bookId=num(body.bookId), quantity=num(body.quantity), unitPrice=num(body.unitPrice), buyerName=text(body.buyerName).slice(0,255);
     if (!Number.isSafeInteger(bookId)||bookId<1||!Number.isSafeInteger(quantity)||quantity<1||!Number.isSafeInteger(unitPrice)||unitPrice<0) return fail("Sách, số lượng hoặc giá bán không hợp lệ.");
     const book=await row<{stock:number}>("SELECT stock FROM center_books WHERE id=? AND status='active'",[bookId]);
     if(!book)return fail("Không tìm thấy sách đang bán.",404);
     if(Number(book.stock)<quantity)return fail("Tồn kho không đủ để bán.",409);
+    let saleId=0;
     await transaction(async connection=>{
       await connection.execute("UPDATE center_books SET stock=stock-? WHERE id=? AND stock>=?",[quantity,bookId,quantity]);
-      await connection.execute("INSERT INTO book_sales (book_id,student_id,quantity,unit_price,sold_by) VALUES (?,?,?,?,?)",[bookId,studentId,quantity,unitPrice,access.user.email]);
+      const [insertResult]=await connection.execute("INSERT INTO book_sales (book_id,buyer_name,quantity,unit_price,sold_by) VALUES (?,?,?,?,?)",[bookId,buyerName||null,quantity,unitPrice,access.user.email]);
+      saleId=Number((insertResult as {insertId:number}).insertId);
     });
-    return json({ok:true},201);
+    return json({ok:true,id:saleId},201);
   }
   if(!hasPermission(access,"books.manage"))return fail("Bạn không có quyền sửa danh mục sách.",403);
   const title=text(body.title),code=text(body.code),publisher=text(body.publisher),id=num(body.id);

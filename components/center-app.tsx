@@ -289,7 +289,7 @@ export default function CenterApp({userName,userEmail,role,permissions,signOutHr
         {screen==="Tiếp nhận"&&<ReceptionPanel onOpenTuition={()=>goTo("Học phí")}/>}
         {screen==="Danh mục sách"&&<BooksPanel mode="catalog" canManage={permissions.includes("books.manage")} canSell={false}/>}
         {screen==="Nhập sách"&&<BooksPanel mode="receive" canManage={permissions.includes("books.manage")} canSell={false}/>}
-        {screen==="Bán sách"&&<BooksPanel mode="sell" canManage={false} canSell={permissions.includes("books.sell")}/>}
+        {screen==="Bán sách"&&<BooksPanel mode="sell" canManage={false} canSell={permissions.includes("books.sell")} userName={userName}/>}
         {screen==="Danh mục văn phòng phẩm"&&<SuppliesPanel mode="catalog" canManage={permissions.includes("supplies.manage")}/>}
         {screen==="Nhập văn phòng phẩm"&&<SuppliesPanel mode="receive" canManage={permissions.includes("supplies.receive")}/>}
         {screen==="Xuất văn phòng phẩm"&&<SuppliesPanel mode="issue" canManage={permissions.includes("supplies.issue")}/>}
