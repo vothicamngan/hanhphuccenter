@@ -1,0 +1,784 @@
+import { execute, row, rows, transaction } from "@/db";
+import { accessFor, dateInVietnam, isAccessResponse, nextCode, text, validDate, type CenterAccess, type CenterRole } from "@/lib/center-api";
+import { defaultRolePermissions, normalizePermissions, permissionGroups, roleNames, type PermissionKey } from "@/lib/permissions";
+import { isVietnameseHoliday } from "@/lib/vietnamese-holidays";
+
+type Body = Record<string, unknown>;
+const json = (body: unknown, status = 200) => Response.json(body, { status });
+const fail = (error: string, status = 400) => json({ error }, status);
+const num = (value: unknown) => Number(value);
+const hasPermission = (access: CenterAccess, permission: PermissionKey) => access.role === "admin" || access.permissions.includes(permission);
+const weekdayLabels:Record<number,string>={1:"Thứ 2",2:"Thứ 3",3:"Thứ 4",4:"Thứ 5",5:"Thứ 6",6:"Thứ 7",7:"Chủ nhật"};
+
+function generateClassDates(startDate:string,weekdays:number[],count:number):string[] {
+  const date=new Date(`${startDate}T00:00:00Z`),dates:string[]=[];
+  for(let scanned=0;dates.length<count&&scanned<count*21+366;scanned++){
+    const isoWeekday=date.getUTCDay()||7;
+    const isoDate=date.toISOString().slice(0,10);
+    if(weekdays.includes(isoWeekday)&&!isVietnameseHoliday(isoDate))dates.push(isoDate);
+    date.setUTCDate(date.getUTCDate()+1);
+  }
+  return dates;
+}
+
+async function bodyOf(request: Request): Promise<Body> {
+  try { const body = await request.json(); return body && typeof body === "object" && !Array.isArray(body) ? body as Body : {}; }
+  catch { return {}; }
+}
+
+async function nextStudentCode() { return nextCode("student_code_sequence", "HV"); }
+async function nextEmployeeCode() { return nextCode("employee_code_sequence", "NV"); }
+
+async function dashboard(access: CenterAccess) {
+  const today = dateInVietnam();
+  const [students, employees, classes, attendance, recentStudents, activeClasses] = await Promise.all([
+    row("SELECT COUNT(*) AS count FROM students WHERE status='active'"),
+    row("SELECT COUNT(*) AS count FROM employees WHERE status='active'"),
+    row("SELECT COUNT(*) AS count FROM center_classes WHERE status='active'"),
+    row("SELECT COALESCE(SUM(status='present'),0) AS present,COALESCE(SUM(status='absent'),0) AS absent,COALESCE(SUM(late_minutes),0) AS lateMinutes FROM staff_attendance WHERE work_date=?", [today]),
+    rows("SELECT s.id,s.code,s.full_name AS fullName,s.phone,s.status,GROUP_CONCAT(c.name SEPARATOR ', ') AS classNames FROM students s LEFT JOIN student_enrollments se ON se.student_id=s.id AND se.status='active' LEFT JOIN center_classes c ON c.id=se.class_id GROUP BY s.id ORDER BY s.id DESC LIMIT 6"),
+    rows("SELECT c.id,c.code,c.name,c.course_name AS courseName,c.schedule,c.start_time AS startTime,c.end_time AS endTime,c.room,e.full_name AS teacherName,(SELECT COUNT(*) FROM student_enrollments se WHERE se.class_id=c.id AND se.status='active') AS studentCount,c.capacity FROM center_classes c LEFT JOIN employees e ON e.id=c.teacher_id WHERE c.status='active' ORDER BY c.id DESC LIMIT 5"),
+  ]);
+  return json({ summary: { students: students?.count ?? 0, employees: employees?.count ?? 0, classes: classes?.count ?? 0, present: attendance?.present ?? 0, absent: attendance?.absent ?? 0, lateMinutes: attendance?.lateMinutes ?? 0 }, recentStudents, activeClasses, today });
+}
+
+async function studentsApi(access: CenterAccess, method: string, body: Body) {
+  if (method === "GET") {
+    const result = access.role === "teacher"
+      ? await rows("SELECT s.id,s.code,s.full_name AS fullName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,s.status,s.note,GROUP_CONCAT(c.name SEPARATOR ', ') AS classNames,MAX(c.id) AS classId FROM students s JOIN student_enrollments se ON se.student_id=s.id AND se.status='active' JOIN center_classes c ON c.id=se.class_id WHERE c.teacher_id=? GROUP BY s.id ORDER BY s.full_name", [access.employeeId])
+      : await rows("SELECT s.id,s.code,s.full_name AS fullName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,s.status,s.note,GROUP_CONCAT(c.name SEPARATOR ', ') AS classNames,MAX(c.id) AS classId FROM students s LEFT JOIN student_enrollments se ON se.student_id=s.id AND se.status='active' LEFT JOIN center_classes c ON c.id=se.class_id GROUP BY s.id ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END,s.full_name");
+    return json({ students: result });
+  }
+  if (!hasPermission(access,"students.manage")) return fail("Bạn không có quyền sửa hồ sơ học viên.", 403);
+  if (method === "DELETE") {
+    const id = num(body.id);
+    if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu mã học viên.");
+    const student = await row("SELECT id FROM students WHERE id=?", [id]);
+    if (!student) return fail("Không tìm thấy học viên.", 404);
+    const history = await row("SELECT (SELECT COUNT(*) FROM tuition_records WHERE student_id=?) AS tuitionCount,(SELECT COUNT(*) FROM student_admissions WHERE student_id=?) AS admissionCount,(SELECT COUNT(*) FROM student_session_reviews WHERE student_id=?) AS attendanceCount,(SELECT COUNT(*) FROM book_sales WHERE student_id=?) AS bookSaleCount", [id,id,id,id]);
+    if (Number(history?.tuitionCount ?? 0) + Number(history?.admissionCount ?? 0) + Number(history?.attendanceCount ?? 0) + Number(history?.bookSaleCount ?? 0) > 0) {
+      return fail("Không thể xóa vì học viên đã có phiếu học phí, tiếp nhận, điểm danh hoặc giao dịch sách. Hãy chuyển trạng thái sang Tạm ngưng để giữ lại lịch sử.", 409);
+    }
+    await transaction(async (connection) => {
+      await connection.execute("DELETE FROM student_enrollments WHERE student_id=?", [id]);
+      await connection.execute("DELETE FROM students WHERE id=?", [id]);
+    });
+    return json({ ok: true });
+  }
+  const name = text(body.fullName);
+  if (!name) return fail("Vui lòng nhập họ tên học viên.");
+  if (method === "POST") {
+    const code = await nextStudentCode();
+    const result = await execute("INSERT INTO students (code,full_name,phone,guardian_name,guardian_phone,status,note) VALUES (?,?,?,?,?,'active',?)", [code,name,text(body.phone),text(body.guardianName),text(body.guardianPhone),text(body.note)]);
+    const classId = num(body.classId);
+    if (classId > 0) await execute("INSERT INTO student_enrollments (student_id,class_id,status) VALUES (?,?,'active')", [result.insertId,classId]);
+    return json({ id: result.insertId, code, fullName: name }, 201);
+  }
+  if (method === "PATCH") {
+    const id = num(body.id);
+    if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu mã hoặc họ tên học viên.");
+    await transaction(async (connection) => {
+      await connection.execute("UPDATE students SET full_name=?,phone=?,guardian_name=?,guardian_phone=?,status=?,note=? WHERE id=?", [name,text(body.phone),text(body.guardianName),text(body.guardianPhone),body.status === "inactive" ? "inactive" : "active",text(body.note),id]);
+      if (body.classId !== undefined) {
+        await connection.execute("UPDATE student_enrollments SET status='completed' WHERE student_id=? AND status='active'", [id]);
+        const classId = num(body.classId);
+        if (classId > 0) await connection.execute("INSERT INTO student_enrollments (student_id,class_id,status) VALUES (?,?,'active') ON DUPLICATE KEY UPDATE status='active'", [id,classId]);
+      }
+    });
+    return json({ ok: true });
+  }
+  return fail("Phương thức không được hỗ trợ.", 405);
+}
+
+async function employeesApi(access: CenterAccess, method: string, body: Body) {
+  if (method === "GET") return json({ employees: await rows(hasPermission(access,"employees.manage") ? "SELECT id,code,full_name AS fullName,phone,position,specialty,status FROM employees ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,full_name" : "SELECT id,full_name AS fullName,position,status FROM employees WHERE status='active' ORDER BY full_name") });
+  if (!hasPermission(access,"employees.manage")) return fail("Bạn không có quyền quản lý nhân sự.", 403);
+  const name = text(body.fullName);
+  if (!name) return fail("Vui lòng nhập họ tên nhân sự.");
+  if (method === "POST") {
+    const code = await nextEmployeeCode();
+    const result = await execute("INSERT INTO employees (code,full_name,phone,position,specialty,status) VALUES (?,?,?,?,?,'active')", [code,name,text(body.phone),text(body.position),text(body.specialty)]);
+    return json({ id: result.insertId, code, fullName: name }, 201);
+  }
+  if (method === "PATCH") {
+    const id = num(body.id);
+    if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu mã hoặc họ tên nhân sự.");
+    await execute("UPDATE employees SET full_name=?,phone=?,position=?,specialty=?,status=? WHERE id=?", [name,text(body.phone),text(body.position),text(body.specialty),body.status === "inactive" ? "inactive" : "active",id]);
+    return json({ ok: true });
+  }
+  return fail("Phương thức không được hỗ trợ.", 405);
+}
+
+async function coursesApi(access: CenterAccess, method: string, body: Body) {
+  if (method === "GET") return json({ courses: await rows("SELECT id,name,category,duration_months AS durationMonths,billing_unit AS billingUnit,lesson_count AS lessonCount,tuition,status FROM courses ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,name") });
+  if (!hasPermission(access,"courses.manage")) return fail("Bạn không có quyền sửa khóa học.", 403);
+  const id = num(body.id), name = text(body.name), duration = num(body.durationMonths), lessonCount=num(body.lessonCount??0), tuition = num(body.tuition), billingUnit=body.billingUnit==="session"?"session":"month";
+  if (!name || !Number.isSafeInteger(duration) || duration < 1 || !Number.isSafeInteger(tuition) || tuition < 0) return fail("Vui lòng nhập tên khóa học, học phí hợp lệ và thời lượng từ 1 tháng.");
+  if (method === "POST") {
+    const result = await execute("INSERT INTO courses (name,category,duration_months,billing_unit,lesson_count,tuition,status) VALUES (?,?,?,?,?,?,'active')", [name,text(body.category,"Tin học"),duration,billingUnit,lessonCount,tuition]);
+    return json({ id: result.insertId }, 201);
+  }
+  if (method === "PATCH") {
+    if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu thông tin khóa học.");
+    await execute("UPDATE courses SET name=?,category=?,duration_months=?,billing_unit=?,lesson_count=?,tuition=?,status=? WHERE id=?", [name,text(body.category,"Tin học"),duration,billingUnit,lessonCount,tuition,body.status === "inactive" ? "inactive" : "active",id]);
+    return json({ ok: true });
+  }
+  return fail("Phương thức không được hỗ trợ.", 405);
+}
+
+async function classesApi(access: CenterAccess, method: string, body: Body) {
+  const select = "SELECT c.id,c.code,c.name,c.course_name AS courseName,c.teacher_id AS teacherId,e.full_name AS teacherName,c.care_employee_id AS careEmployeeId,care.full_name AS careEmployeeName,c.room,c.schedule,(SELECT MIN(s.lesson_date) FROM class_program_sessions s WHERE s.class_id=c.id) AS startDate,c.start_time AS startTime,c.end_time AS endTime,c.capacity,c.status,(SELECT COUNT(*) FROM student_enrollments se WHERE se.class_id=c.id AND se.status='active') AS studentCount FROM center_classes c LEFT JOIN employees e ON e.id=c.teacher_id LEFT JOIN employees care ON care.id=c.care_employee_id";
+  if (method === "GET") {
+    const result = access.role === "teacher"
+      ? await rows(`${select} WHERE c.teacher_id=? ORDER BY c.name`, [access.employeeId])
+      : await rows(`${select} ORDER BY CASE c.status WHEN 'active' THEN 0 ELSE 1 END,c.name`);
+    return json({ classes: result });
+  }
+  if (!hasPermission(access,"classes.manage")) return fail("Bạn không có quyền sửa lớp học.", 403);
+  const id = num(body.id), name = text(body.name), courseName = text(body.courseName);
+  if (!name || !courseName) return fail("Vui lòng nhập tên lớp và khóa học.");
+  const teacherId = num(body.teacherId) || null;
+  const careEmployeeId=num(body.careEmployeeId)||null;
+  const hasScheduleInput=Array.isArray(body.scheduleDays);
+  const requestedDays=hasScheduleInput?(body.scheduleDays as unknown[]).map(Number):[];
+  const legacySchedule=text(body.schedule);
+  const weekdayNumbers=[...new Set(hasScheduleInput?requestedDays:Object.keys(weekdayLabels).map(Number).filter(day=>legacySchedule.includes(weekdayLabels[day])))].filter(day=>Number.isInteger(day)&&day>=1&&day<=7).sort((a,b)=>a-b);
+  const startDate=text(body.startDate),startTime=text(body.startTime),endTime=text(body.endTime);
+  const scheduling=method==="POST"||hasScheduleInput;
+  if(scheduling&&(!validDate(startDate)||weekdayNumbers.length===0||!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(startTime)||!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(endTime)||startTime>=endTime))return fail("Hãy chọn ngày bắt đầu, ít nhất một thứ học và khung giờ hợp lệ.");
+  const schedule=weekdayNumbers.length?weekdayNumbers.map(day=>weekdayLabels[day]).join(", "):legacySchedule;
+  const values = [name,courseName,teacherId,careEmployeeId,text(body.room),schedule,startTime,endTime,Math.max(1,num(body.capacity) || 15)];
+  let sessionCount=0,generatedDates:string[]=[];
+  if(scheduling){
+    const course=await row<{lessonCount:number;durationMonths:number}>("SELECT lesson_count AS lessonCount,duration_months AS durationMonths FROM courses WHERE LOWER(TRIM(name))=LOWER(TRIM(?)) LIMIT 1",[courseName]);
+    sessionCount=num(body.sessionCount)||Number(course?.lessonCount)||0;
+    if(!sessionCount&&course?.durationMonths)sessionCount=Number(course.durationMonths)*4*weekdayNumbers.length;
+    if(!Number.isSafeInteger(sessionCount)||sessionCount<1||sessionCount>500)return fail("Số buổi học phải từ 1 đến 500. Hãy cấu hình số buổi cho khóa học hoặc nhập số buổi cần xếp.");
+    generatedDates=generateClassDates(startDate,weekdayNumbers,sessionCount);
+    if(generatedDates.length!==sessionCount)return fail("Không thể tạo đủ lịch học từ ngày bắt đầu đã chọn.");
+  }
+  if (method === "POST") {
+    const code = text(body.code, `LH-${String(Date.now()).slice(-6)}`);
+    const created=await transaction(async connection=>{
+      const [result]=await connection.execute("INSERT INTO center_classes (name,course_name,teacher_id,care_employee_id,room,schedule,start_time,end_time,capacity,code,status) VALUES (?,?,?,?,?,?,?,?,?,?,'active')",[...values,code]);
+      const classId=Number((result as {insertId:number}).insertId);
+      for(let index=0;index<generatedDates.length;index++)await connection.execute("INSERT INTO class_program_sessions (class_id,session_number,title,content,lesson_date) VALUES (?,?,?,'',?)",[classId,index+1,`Buổi ${index+1}`,generatedDates[index]]);
+      return {id:classId,code,name,sessions:generatedDates.length};
+    });
+    return json(created, 201);
+  }
+  if (method === "PATCH") {
+    if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu thông tin lớp học.");
+    if(scheduling&&generatedDates.length){
+      const existing=await rows<{id:number;sessionNumber:number}>("SELECT id,session_number AS sessionNumber FROM class_program_sessions WHERE class_id=? ORDER BY session_number",[id]);
+      if(!existing.length)for(let index=0;index<generatedDates.length;index++)await execute("INSERT INTO class_program_sessions (class_id,session_number,title,content,lesson_date) VALUES (?,?,?,'',?)",[id,index+1,`Buổi ${index+1}`,generatedDates[index]]);
+    }
+    await execute("UPDATE center_classes SET name=?,course_name=?,teacher_id=?,care_employee_id=?,room=?,schedule=?,start_time=?,end_time=?,capacity=?,status=? WHERE id=?", [...values,body.status === "inactive" ? "inactive" : "active",id]);
+    return json({ ok: true });
+  }
+  return fail("Phương thức không được hỗ trợ.", 405);
+}
+
+async function attendanceApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  if (method === "GET") {
+    const date = url.searchParams.get("date") || dateInVietnam();
+    const shift = text(url.searchParams.get("shift"), "Ca chính") || "Ca chính";
+    if (!validDate(date)) return fail("Ngày chấm công không hợp lệ.");
+    const scheduled = shift === "Theo lịch phân công";
+    const scheduleFields = scheduled ? ", (SELECT MIN(w.start_time) FROM work_assignments w WHERE w.employee_id=e.id AND w.work_date=?) AS scheduledStart, (SELECT MAX(w.end_time) FROM work_assignments w WHERE w.employee_id=e.id AND w.work_date=?) AS scheduledEnd, (SELECT GROUP_CONCAT(DISTINCT w.assignment_type ORDER BY w.assignment_type SEPARATOR ',') FROM work_assignments w WHERE w.employee_id=e.id AND w.work_date=?) AS scheduledTypes" : "";
+    const sql = `SELECT e.id AS employeeId,e.code,e.full_name AS fullName,e.position,a.status,a.late_minutes AS lateMinutes,a.note,a.recorded_by_name AS recordedByName${scheduleFields} FROM employees e LEFT JOIN staff_attendance a ON a.employee_id=e.id AND a.work_date=? AND a.shift_name=? WHERE e.status='active'`;
+    const params: (string|number)[] = scheduled ? [date,date,date,date,shift] : [date,shift];
+    const entries = access.role === "teacher"
+      ? await rows(`${sql}${scheduled ? " AND EXISTS (SELECT 1 FROM work_assignments wa WHERE wa.employee_id=e.id AND wa.work_date=?)" : ""} AND e.id=? ORDER BY e.full_name`, [...params,...(scheduled ? [date] : []),access.employeeId])
+      : await rows(`${sql}${scheduled ? " AND EXISTS (SELECT 1 FROM work_assignments wa WHERE wa.employee_id=e.id AND wa.work_date=?)" : ""} ORDER BY e.full_name`, [...params,...(scheduled ? [date] : [])]);
+    return json({ entries, date, shift });
+  }
+  if (!hasPermission(access,"attendance.manage")) return fail("Bạn không có quyền ghi chấm công.", 403);
+  const date = text(body.date), shift = text(body.shift, "Ca chính") || "Ca chính";
+  const entries = Array.isArray(body.entries) ? body.entries as Body[] : null;
+  if (!validDate(date) || !entries) return fail("Ngày hoặc danh sách chấm công không hợp lệ.");
+  if (date !== dateInVietnam()) return fail("Chấm công chỉ được chỉnh sửa trong ngày hiện tại.", 409);
+  if (shift === "Theo lịch phân công") {
+    for (const entry of entries) if (num(entry.employeeId) && !await row("SELECT id FROM work_assignments WHERE employee_id=? AND work_date=? LIMIT 1",[num(entry.employeeId),date])) return fail("Chỉ chấm công cho nhân viên có lịch phân công trong ngày này.",409);
+  }
+  const now = new Date();
+  await transaction(async (connection) => {
+    for (const entry of entries) {
+      const employeeId = num(entry.employeeId);
+      if (!employeeId || (entry.status !== "present" && entry.status !== "absent")) continue;
+      const status = entry.status;
+      const lateMinutes = status === "present" ? Math.min(1440,Math.max(0,Math.floor(num(entry.lateMinutes) || 0))) : 0;
+      await connection.execute("INSERT INTO staff_attendance (employee_id,work_date,shift_name,status,late_minutes,note,recorded_by,recorded_by_name,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE status=VALUES(status),late_minutes=VALUES(late_minutes),note=VALUES(note),recorded_by=VALUES(recorded_by),recorded_by_name=VALUES(recorded_by_name),updated_at=CURRENT_TIMESTAMP", [employeeId,date,shift,status,lateMinutes,text(entry.note).slice(0,500),access.user.email,access.user.displayName,now]);
+    }
+  });
+  return json({ ok: true, saved: entries.length });
+}
+
+async function attendanceReport(access: CenterAccess, url: URL) {
+  const month = url.searchParams.get("month") || dateInVietnam().slice(0,7);
+  if (!/^\d{4}-\d{2}$/.test(month)) return fail("Tháng báo cáo không hợp lệ.");
+  const sql = "SELECT e.id AS employeeId,e.code,e.full_name AS fullName,e.position,COUNT(DISTINCT CASE WHEN a.status='present' THEN a.work_date END) AS presentDays,COUNT(DISTINCT CASE WHEN a.status='absent' THEN a.work_date END) AS absentDays,SUM(CASE WHEN a.status='present' AND a.late_minutes>0 THEN 1 ELSE 0 END) AS lateCount,SUM(CASE WHEN a.status='present' THEN a.late_minutes ELSE 0 END) AS lateMinutes FROM employees e LEFT JOIN staff_attendance a ON a.employee_id=e.id AND DATE_FORMAT(a.work_date,'%Y-%m')=?";
+  const hoursSql = "SELECT w.employee_id AS employeeId,w.assignment_type AS assignmentType,SUM(TIMESTAMPDIFF(MINUTE,w.start_time,w.end_time)) AS minutes FROM work_assignments w JOIN staff_attendance a ON a.employee_id=w.employee_id AND a.work_date=w.work_date AND a.status='present' WHERE DATE_FORMAT(w.work_date,'%Y-%m')=?";
+  const [employees, hours] = access.role === "teacher"
+    ? await Promise.all([
+      rows(`${sql} WHERE e.id=? GROUP BY e.id ORDER BY e.full_name`, [month,access.employeeId]),
+      rows(`${hoursSql} AND w.employee_id=? GROUP BY w.employee_id,w.assignment_type`, [month,access.employeeId]),
+    ])
+    : await Promise.all([
+      rows(`${sql} GROUP BY e.id ORDER BY e.full_name`, [month]),
+      rows(`${hoursSql} GROUP BY w.employee_id,w.assignment_type`, [month]),
+    ]);
+  const byEmployee = new Map<number, Record<string, number>>();
+  for (const row of hours as Array<{employeeId:number;assignmentType:string;minutes:number}>) {
+    const current = byEmployee.get(Number(row.employeeId)) ?? {};
+    current[row.assignmentType] = Number(row.minutes) || 0;
+    byEmployee.set(Number(row.employeeId), current);
+  }
+  const report = (employees as Array<Record<string, unknown>>).map(employee => {
+    const minutes = byEmployee.get(Number(employee.employeeId)) ?? {};
+    const late = Number(employee.lateMinutes) || 0;
+    const order = ["consulting","assistant","lead_teacher"];
+    const remaining = {...minutes};
+    let deduct = late;
+    for (const type of order) {
+      const used = Math.min(deduct, remaining[type] ?? 0);
+      remaining[type] = (remaining[type] ?? 0) - used;
+      deduct -= used;
+    }
+    const hoursOf = (type: string) => Math.round(((remaining[type] ?? 0) / 60) * 100) / 100;
+    const consultingHours = hoursOf("consulting");
+    const assistantHours = hoursOf("assistant");
+    const leadTeacherHours = hoursOf("lead_teacher");
+    return {...employee, consultingHours, assistantHours, leadTeacherHours, workedHours: Math.round((consultingHours + assistantHours + leadTeacherHours) * 100) / 100};
+  });
+  return json({ month, employees: report });
+}
+
+async function usersApi(access: CenterAccess, method: string, body: Body) {
+  if (access.role !== "admin") return fail("Chỉ Admin được quản lý tài khoản.",403);
+  if (method === "GET") return json({ users: await rows("SELECT cu.id,cu.email,cu.full_name AS fullName,cu.role,cu.employee_id AS employeeId,e.full_name AS employeeName,cu.status,cu.created_at AS createdAt FROM center_users cu LEFT JOIN employees e ON e.id=cu.employee_id ORDER BY CASE cu.role WHEN 'admin' THEN 0 WHEN 'manager' THEN 1 WHEN 'cashier' THEN 2 ELSE 3 END,cu.full_name,cu.email") });
+  const known = new Set([...builtinRoles, ...(await rows<{role:string}>("SELECT role FROM center_role_permissions")).map(item => item.role)]);
+  const validRole = (value: unknown): value is string => known.has(String(value));
+  if (method === "POST") {
+    const email = text(body.email).toLowerCase(), fullName = text(body.fullName), role = validRole(body.role) ? body.role : "manager";
+    const employeeId = role === "teacher" ? num(body.employeeId) : 0;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail("Vui lòng nhập địa chỉ email hợp lệ.");
+    if (role === "teacher" && (!Number.isSafeInteger(employeeId) || !employeeId)) return fail("Hãy liên kết tài khoản giáo viên với hồ sơ nhân sự.");
+    if (employeeId && !await row("SELECT id FROM employees WHERE id=? LIMIT 1", [employeeId])) return fail("Không tìm thấy hồ sơ nhân sự đã chọn.");
+    if (await row("SELECT id FROM center_users WHERE email=? LIMIT 1", [email])) return fail("Email này đã có trong danh sách.", 409);
+    if (employeeId && await row("SELECT id FROM center_users WHERE employee_id=? LIMIT 1", [employeeId])) return fail("Hồ sơ nhân sự này đã được liên kết với tài khoản khác.", 409);
+    await execute("INSERT INTO center_users (email,full_name,role,employee_id,status) VALUES (?,?,?,?,'active')", [email,fullName || email,role,employeeId || null]);
+    return json({ ok: true }, 201);
+  }
+  if (method === "PATCH") {
+    const id = num(body.id);
+    if (!Number.isSafeInteger(id) || id < 1) return fail("Tài khoản không hợp lệ.");
+    const current = await row("SELECT id,email,full_name AS fullName,role,employee_id AS employeeId,status FROM center_users WHERE id=? LIMIT 1", [id]);
+    if (!current) return fail("Không tìm thấy tài khoản.", 404);
+    const role = validRole(body.role) ? body.role : current.role as CenterRole;
+    const employeeId = role === "teacher" ? num(body.employeeId ?? current.employeeId) : 0;
+    if (role === "teacher" && (!Number.isSafeInteger(employeeId) || !employeeId)) return fail("Hãy liên kết tài khoản giáo viên với hồ sơ nhân sự.");
+    if (employeeId && await row("SELECT id FROM center_users WHERE employee_id=? AND id<>? LIMIT 1", [employeeId,id])) return fail("Hồ sơ nhân sự này đã được liên kết với tài khoản khác.", 409);
+    const status = body.status === "active" || body.status === "inactive" ? body.status : current.status;
+    const fullName = body.fullName === undefined ? String(current.fullName) : text(body.fullName);
+    if (String(current.email).toLowerCase() === access.user.email && (role !== "admin" || status !== "active")) return fail("Bạn không thể tự hạ quyền hoặc khóa tài khoản đang đăng nhập.");
+    if (current.role === "admin" && (role !== "admin" || status !== "active")) {
+      const count = await row<{ count: number }>("SELECT COUNT(*) AS count FROM center_users WHERE role='admin' AND status='active'");
+      if (Number(count?.count ?? 0) <= 1) return fail("Không thể khóa hoặc hạ quyền quản trị viên cuối cùng.");
+    }
+    await execute("UPDATE center_users SET full_name=?,role=?,employee_id=?,status=? WHERE id=?", [fullName || current.email,role,employeeId || null,status,id]);
+    return json({ ok: true });
+  }
+  return fail("Phương thức không được hỗ trợ.", 405);
+}
+
+const builtinRoles = ["admin","manager","cashier","teacher"] as const;
+function roleSlug(name: string) {
+  const base = name.normalize("NFD").replace(/\p{M}/gu,"").toLowerCase().replace(/đ/g,"d").replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"").slice(0,24);
+  return base || `vai-tro-${Date.now().toString(36)}`;
+}
+async function ensureRoleNameColumn() {
+  const column = await row("SHOW COLUMNS FROM center_role_permissions LIKE 'name'");
+  if (!column) await execute("ALTER TABLE center_role_permissions ADD COLUMN name VARCHAR(80) NOT NULL DEFAULT ''");
+}
+async function permissionsApi(access: CenterAccess, method: string, body: Body) {
+  if (access.role !== "admin") return fail("Chỉ Admin được cấu hình quyền theo vai trò.",403);
+  await ensureRoleNameColumn();
+  const configured = await rows<{role:string;name:string;permissionsJson:string|PermissionKey[]}>("SELECT role,name,permissions_json AS permissionsJson FROM center_role_permissions");
+  const byRole = new Map(configured.map(item => [item.role, item]));
+  const custom = configured.filter(item => !builtinRoles.includes(item.role as typeof builtinRoles[number]) && item.name);
+  const roles = [...builtinRoles, ...custom.map(item => item.role)];
+  if (method === "GET") {
+    return json({roles:roles.map(role => {
+      const saved = byRole.get(role);
+      const parsed = typeof saved?.permissionsJson === "string" ? JSON.parse(saved.permissionsJson) : saved?.permissionsJson;
+      const fallback = defaultRolePermissions[role as keyof typeof defaultRolePermissions] ?? [];
+      return {role, name: roleNames[role as keyof typeof roleNames] || saved?.name || role, permissions: role==="admin" ? defaultRolePermissions.admin : normalizePermissions(parsed, fallback)};
+    })});
+  }
+  if (method === "POST" && body.action === "create") {
+    const name = text(body.name);
+    if (name.length < 2) return fail("Hãy nhập tên vai trò.");
+    let role = roleSlug(name);
+    let n = 2;
+    while (roles.includes(role)) role = `${roleSlug(name).slice(0,28)}-${n++}`;
+    await execute("INSERT INTO center_role_permissions (role,name,permissions_json) VALUES (?,?,?)",[role,name,JSON.stringify([])]);
+    return json({ok:true,role,name,permissions:[]},201);
+  }
+  if (method === "POST") {
+    const role = text(body.role);
+    if (!roles.includes(role)) return fail("Vai trò không hợp lệ.");
+    if (role === "admin") return fail("Vai trò Admin luôn có toàn quyền.");
+    const permissions = normalizePermissions(body.permissions);
+    const name = byRole.get(role)?.name || roleNames[role as keyof typeof roleNames] || role;
+    await execute("INSERT INTO center_role_permissions (role,name,permissions_json) VALUES (?,?,?) ON DUPLICATE KEY UPDATE permissions_json=VALUES(permissions_json),updated_at=CURRENT_TIMESTAMP",[role,name,JSON.stringify(permissions)]);
+    return json({ok:true,role,permissions});
+  }
+  return fail("Phương thức không được hỗ trợ.",405);
+}
+
+function requiredPermission(resource:string,method:string,body:Body):PermissionKey|null {
+  if(resource==="permissions")return "users.manage";
+  if(resource==="users")return "users.manage";
+  if(resource==="dashboard")return "dashboard.view";
+  if(resource==="students")return method==="GET"?"students.view":"students.manage";
+  if(resource==="employees")return method==="GET"?"employees.view":"employees.manage";
+  if(resource==="classes")return method==="GET"?"classes.view":"classes.manage";
+  if(resource==="courses")return method==="GET"?"courses.view":"courses.manage";
+  if(resource==="attendance/report")return "attendance.report";
+  if(resource==="attendance")return method==="GET"?"attendance.view":"attendance.manage";
+  if(resource==="tuition")return method==="GET"?"tuition.view":"tuition.manage";
+  if(resource==="admissions")return method==="GET"?"reception.view":"reception.manage";
+  if(resource==="class-program")return method==="GET"?"program.view":"program.manage";
+  if(resource==="class-roll")return method==="GET"?"program.view":"program.manage";
+  if(resource==="books")return method==="GET"?"books.view":method==="POST"&&body.action==="sell"?"books.sell":"books.manage";
+  if(resource==="supplies")return method==="GET"?"supplies.view":body.action==="receive"?"supplies.receive":body.action==="issue"?"supplies.issue":"supplies.manage";
+  if(resource==="reports/revenue")return "revenue.view";
+  if(resource==="work-assignments")return method==="GET"?"work_schedule.view":"work_schedule.manage";
+  return null;
+}
+
+async function tuitionApi(access: CenterAccess, method: string, body: Body) {
+  if (!hasPermission(access,method==="GET"?"tuition.view":"tuition.manage")) return fail("Bạn không có quyền quản lý học phí.", 403);
+  if (method === "GET") return json({ records: await rows("SELECT tr.id,tr.student_id AS studentId,s.code AS studentCode,s.full_name AS studentName,s.phone AS studentPhone,tr.course_id AS courseId,c.name AS courseName,tr.class_id AS classId,cl.name AS className,tr.paid_by_name AS paidByName,tr.base_amount AS baseAmount,tr.discount_type AS discountType,tr.discount_value AS discountValue,tr.discount_amount AS discountAmount,tr.final_amount AS finalAmount,tr.status,tr.note,tr.paid_at AS paidAt,tr.created_at AS createdAt FROM tuition_records tr JOIN students s ON s.id=tr.student_id JOIN courses c ON c.id=tr.course_id LEFT JOIN center_classes cl ON cl.id=tr.class_id ORDER BY tr.id DESC") });
+  if (method === "POST") {
+    const studentId = num(body.studentId), courseId = num(body.courseId), classId = num(body.classId)||null, admissionId = body.admissionId === undefined ? null : num(body.admissionId);
+    const discountType = body.discountType === "percent" ? "percent" : "fixed", discountValue = num(body.discountValue ?? 0);
+    if (!Number.isSafeInteger(studentId) || studentId < 1 || !Number.isSafeInteger(courseId) || courseId < 1 || !Number.isSafeInteger(discountValue) || discountValue < 0 || (discountType === "percent" && discountValue > 100)) return fail("Vui lòng chọn học viên, khóa học và nhập mức giảm hợp lệ.");
+    const student = await row("SELECT id FROM students WHERE id=? AND status='active' LIMIT 1", [studentId]);
+    const course = await row("SELECT id,tuition FROM courses WHERE id=? AND status='active' LIMIT 1", [courseId]);
+    if(classId && !await row("SELECT cl.id FROM center_classes cl JOIN courses co ON LOWER(TRIM(co.name))=LOWER(TRIM(cl.course_name)) WHERE cl.id=? AND co.id=? AND cl.status='active'",[classId,courseId]))return fail("Lớp được chọn không thuộc khóa học này.",409);
+    if (!student) return fail("Học viên không tồn tại hoặc đã tạm ngưng.");
+    if (!course) return fail("Khóa học không tồn tại hoặc đã tạm ngưng.");
+    if (admissionId !== null) {
+      if (!Number.isSafeInteger(admissionId) || admissionId < 1) return fail("Mã hồ sơ tiếp nhận không hợp lệ.");
+      const admission = await row("SELECT student_id AS studentId,course_id AS courseId,status,tuition_record_id AS tuitionRecordId FROM student_admissions WHERE id=? LIMIT 1", [admissionId]);
+      if (!admission || admission.status !== "waiting_payment" || admission.tuitionRecordId || Number(admission.studentId) !== studentId || Number(admission.courseId) !== courseId) return fail("Hồ sơ chưa đến bước thu học phí hoặc đã có phiếu học phí.", 409);
+    }
+    const baseAmount = num(course.tuition), normalized = discountType === "fixed" ? Math.min(discountValue,baseAmount) : discountValue;
+    const discountAmount = discountType === "percent" ? Math.round(baseAmount * normalized / 100) : normalized;
+    const finalAmount = Math.max(0,baseAmount - discountAmount);
+    const result = await transaction(async (connection) => {
+      const [inserted] = await connection.execute("INSERT INTO tuition_records (student_id,course_id,class_id,base_amount,discount_type,discount_value,discount_amount,final_amount,status,note) VALUES (?,?,?,?,?,?,?,?,'unpaid',?)", [studentId,courseId,classId,baseAmount,discountType,normalized,discountAmount,finalAmount,text(body.note)]);
+      const insertId = (inserted as { insertId: number }).insertId;
+      if (admissionId !== null) await connection.execute("UPDATE student_admissions SET tuition_record_id=?,class_id=? WHERE id=?", [insertId,classId,admissionId]);
+      return insertId;
+    });
+    return json({ id: result, baseAmount, discountAmount, finalAmount }, 201);
+  }
+  if (method === "PATCH") {
+    const id = num(body.id), status = body.status === "paid" ? "paid" : "unpaid";
+    if (!Number.isSafeInteger(id) || id < 1) return fail("Mã khoản học phí không hợp lệ.");
+    const current = await row("SELECT status FROM tuition_records WHERE id=? LIMIT 1", [id]);
+    if (!current) return fail("Không tìm thấy phiếu học phí.", 404);
+    if (current.status === "paid" && status === "unpaid" && access.role === "cashier") return fail("Thu ngân không có quyền hoàn tác phiếu đã xác nhận thu tiền.", 403);
+    if (status === "unpaid") {
+      const admission = await row("SELECT student_id AS studentId,class_id AS classId,status FROM student_admissions WHERE tuition_record_id=? LIMIT 1", [id]);
+      if (admission?.status === "assigned" && access.role !== "admin") return fail("Chỉ Admin mới được hoàn tác khoản thu sau khi đã xếp lớp.", 409);
+      if (admission?.status === "assigned") {
+        await transaction(async (connection) => {
+          await connection.execute("UPDATE tuition_records SET status='unpaid',paid_at=NULL,paid_by=NULL,paid_by_name=NULL WHERE id=?", [id]);
+          await connection.execute("UPDATE student_admissions SET status='waiting_payment',class_id=NULL,assigned_at=NULL WHERE tuition_record_id=?", [id]);
+          await connection.execute("UPDATE student_enrollments SET status='completed' WHERE student_id=? AND class_id=? AND status='active'", [admission.studentId,admission.classId]);
+        });
+        return json({ ok: true });
+      }
+    }
+    await transaction(async (connection) => {
+      await connection.execute("UPDATE tuition_records SET status=?,paid_at=IF(?='paid',CURRENT_TIMESTAMP,NULL),paid_by=IF(?='paid',?,NULL),paid_by_name=IF(?='paid',?,NULL) WHERE id=?", [status,status,status,access.user.email,status,access.user.displayName,id]);
+      await connection.execute("UPDATE student_admissions SET status=?,class_id=IF(?='unpaid',NULL,class_id) WHERE tuition_record_id=? AND status IN ('waiting_payment','waiting_class')", [status === "paid" ? "waiting_class" : "waiting_payment",status,id]);
+    });
+    return json({ ok: true });
+  }
+  return fail("Phương thức không được hỗ trợ.", 405);
+}
+
+async function admissionsApi(access: CenterAccess, method: string, body: Body) {
+  if (!hasPermission(access,method==="GET"?"reception.view":"reception.manage")) return fail("Bạn không có quyền quản lý tiếp nhận.", 403);
+  if (method === "GET") return json({ admissions: await rows("SELECT a.id,a.student_id AS studentId,s.code AS studentCode,s.full_name AS studentName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,a.course_id AS courseId,co.name AS courseName,co.tuition,a.referrer_employee_id AS referrerEmployeeId,ref.full_name AS referrerName,a.commission_percent AS commissionPercent,a.status,a.tuition_record_id AS tuitionRecordId,tr.status AS tuitionStatus,tr.final_amount AS finalAmount,a.class_id AS classId,cl.name AS className,a.created_at AS createdAt,a.tested_at AS testedAt,a.assigned_at AS assignedAt FROM student_admissions a JOIN students s ON s.id=a.student_id JOIN courses co ON co.id=a.course_id LEFT JOIN employees ref ON ref.id=a.referrer_employee_id LEFT JOIN tuition_records tr ON tr.id=a.tuition_record_id LEFT JOIN center_classes cl ON cl.id=a.class_id ORDER BY a.id DESC") });
+  if (method === "POST") {
+    const fullName = text(body.fullName), courseId = num(body.courseId);
+    if (!fullName || !Number.isSafeInteger(courseId) || courseId < 1) return fail("Vui lòng nhập tên học viên và chọn khóa học đăng ký.");
+    if (!await row("SELECT id FROM courses WHERE id=? AND status='active' LIMIT 1", [courseId])) return fail("Khóa học không tồn tại hoặc đã tạm ngưng.");
+    const code = await nextStudentCode();
+    const referrerEmployeeId=num(body.referrerEmployeeId)||null, commissionPercent=num(body.commissionPercent||0);
+    if(commissionPercent<0||commissionPercent>100)return fail("Tỷ lệ hoa hồng phải từ 0 đến 100%.");
+    const admission = await transaction(async (connection) => {
+      const [studentResult] = await connection.execute("INSERT INTO students (code,full_name,phone,guardian_name,guardian_phone,status,note) VALUES (?,?,?,?,?,'active',?)", [code,fullName,text(body.phone),text(body.guardianName),text(body.guardianPhone),text(body.note)]);
+      const studentId = (studentResult as { insertId: number }).insertId;
+      const [admissionResult] = await connection.execute("INSERT INTO student_admissions (student_id,course_id,referrer_employee_id,commission_percent,status) VALUES (?,?,?,?,'waiting_test')", [studentId,courseId,referrerEmployeeId,commissionPercent]);
+      return { studentId, id: (admissionResult as { insertId: number }).insertId };
+    });
+    return json({ ...admission, code }, 201);
+  }
+  if (method === "PATCH") {
+    const id = num(body.id);
+    if (!Number.isSafeInteger(id) || id < 1) return fail("Mã hồ sơ tiếp nhận không hợp lệ.");
+    if (body.action === "tested") {
+      const admission = await row("SELECT id,status FROM student_admissions WHERE id=? LIMIT 1", [id]);
+      if (!admission) return fail("Không tìm thấy hồ sơ tiếp nhận.", 404);
+      if (admission.status !== "waiting_test") return fail("Hồ sơ này không còn chờ test đầu vào.", 409);
+      await execute("UPDATE student_admissions SET status='waiting_payment',tested_at=CURRENT_TIMESTAMP WHERE id=?", [id]);
+      return json({ ok: true });
+    }
+    if (body.action === "assign_class") {
+      const classId = num(body.classId);
+      if (!Number.isSafeInteger(classId) || classId < 1) return fail("Vui lòng chọn lớp học.");
+      const admission = await row("SELECT a.student_id AS studentId,a.status,tr.status AS tuitionStatus,co.name AS courseName FROM student_admissions a JOIN courses co ON co.id=a.course_id LEFT JOIN tuition_records tr ON tr.id=a.tuition_record_id WHERE a.id=? LIMIT 1", [id]);
+      if (!admission) return fail("Không tìm thấy hồ sơ tiếp nhận.", 404);
+      if (admission.status !== "waiting_class" || admission.tuitionStatus !== "paid") return fail("Chỉ xếp lớp sau khi đã thu học phí.", 409);
+      const classroom = await row("SELECT id,capacity,(SELECT COUNT(*) FROM student_enrollments se WHERE se.class_id=center_classes.id AND se.status='active') AS studentCount FROM center_classes WHERE id=? AND status='active' AND LOWER(TRIM(course_name))=LOWER(TRIM(?)) LIMIT 1", [classId,admission.courseName]);
+      if (!classroom) return fail("Lớp không khớp khóa học hoặc đang tạm ngưng.");
+      if (num(classroom.studentCount) >= num(classroom.capacity)) return fail("Lớp đã đủ sĩ số.", 409);
+      await transaction(async (connection) => {
+        await connection.execute("INSERT INTO student_enrollments (student_id,class_id,status) VALUES (?,?,'active') ON DUPLICATE KEY UPDATE status='active'", [admission.studentId,classId]);
+        await connection.execute("UPDATE student_admissions SET status='assigned',class_id=?,assigned_at=CURRENT_TIMESTAMP WHERE id=?", [classId,id]);
+      });
+      return json({ ok: true });
+    }
+    return fail("Thao tác tiếp nhận không hợp lệ.");
+  }
+  return fail("Phương thức không được hỗ trợ.", 405);
+}
+
+async function classProgramApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  if (method === "GET") {
+    const classId = num(url.searchParams.get("classId"));
+    if (!Number.isSafeInteger(classId) || classId < 1) return fail("Hãy chọn lớp học.");
+    const classroom = await row<{id:number;teacherId:number|null}>("SELECT id,teacher_id AS teacherId FROM center_classes WHERE id=?", [classId]);
+    if (!classroom) return fail("Không tìm thấy lớp học.",404);
+    if (access.role === "teacher" && Number(classroom.teacherId) !== access.employeeId) return fail("Bạn không được xem lớp học này.",403);
+    const [sessions, students] = await Promise.all([
+      rows("SELECT s.id,s.session_number AS sessionNumber,s.title,s.content,s.class_review AS classReview,s.lesson_date AS lessonDate FROM class_program_sessions s WHERE s.class_id=? ORDER BY s.session_number", [classId]),
+      rows("SELECT st.id,st.code,st.full_name AS fullName FROM students st JOIN student_enrollments e ON e.student_id=st.id AND e.status='active' WHERE e.class_id=? ORDER BY st.full_name", [classId]),
+    ]);
+    const reviews = sessions.length ? await rows(`SELECT r.id,r.session_id AS sessionId,r.student_id AS studentId,r.attendance_status AS attendanceStatus,r.score,r.comment,r.reviewed_by AS reviewedBy FROM student_session_reviews r WHERE r.session_id IN (${sessions.map(()=>"?").join(",")})`, sessions.map(s=>Number(s.id))) : [];
+    return json({sessions,students,reviews});
+  }
+  const classId = num(body.classId), sessionNumber = num(body.sessionNumber);
+  if (!Number.isSafeInteger(classId) || classId < 1) return fail("Lớp học không hợp lệ.");
+  const classroom = await row<{id:number;teacherId:number|null}>("SELECT id,teacher_id AS teacherId FROM center_classes WHERE id=?", [classId]);
+  if (!classroom) return fail("Không tìm thấy lớp học.",404);
+  if (access.role === "teacher" && Number(classroom.teacherId) !== access.employeeId) return fail("Bạn không được cập nhật lớp học này.",403);
+  if(method==="PATCH"&&body.action==="class_review"){
+    if(!hasPermission(access,"program.manage"))return fail("Bạn không có quyền ghi đánh giá chung của lớp.",403);
+    const sessionId=num(body.sessionId);
+    if(!Number.isSafeInteger(sessionId)||sessionId<1)return fail("Thiếu buổi học cần đánh giá.");
+    if(!await row("SELECT id FROM class_program_sessions WHERE id=? AND class_id=?",[sessionId,classId]))return fail("Không tìm thấy buổi học trong lớp này.",404);
+    await execute("UPDATE class_program_sessions SET class_review=? WHERE id=? AND class_id=?",[text(body.classReview),sessionId,classId]);
+    return json({ok:true});
+  }
+  if (method === "POST") {
+    if (!hasPermission(access,"program.manage")) return fail("Bạn không có quyền tạo khung chương trình.",403);
+    const title=text(body.title), content=text(body.content);
+    const lessonDate=text(body.lessonDate) || null;
+    if (!Number.isSafeInteger(sessionNumber)||sessionNumber<1||!title) return fail("Hãy nhập buổi học và tên nội dung.");
+    if (lessonDate && !validDate(lessonDate)) return fail("Ngày học không hợp lệ.");
+    await execute("INSERT INTO class_program_sessions (class_id,session_number,title,content,lesson_date) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE title=VALUES(title),content=VALUES(content),lesson_date=VALUES(lesson_date)",[classId,sessionNumber,title,content,lessonDate]);
+    return json({ok:true},201);
+  }
+  if (method === "PATCH") {
+    if (!hasPermission(access,"program.manage")) return fail("Bạn không có quyền ghi đánh giá buổi học.",403);
+    const sessionId=num(body.sessionId), studentId=num(body.studentId);
+    if (!Number.isSafeInteger(sessionId)||sessionId<1||!Number.isSafeInteger(studentId)||studentId<1) return fail("Thiếu thông tin buổi học hoặc học viên.");
+    const session=await row("SELECT id FROM class_program_sessions WHERE id=? AND class_id=?",[sessionId,classId]);
+    const enrolled=await row("SELECT id FROM student_enrollments WHERE student_id=? AND class_id=? AND status='active'",[studentId,classId]);
+    if (!session||!enrolled) return fail("Học viên chưa được xếp vào lớp này.",409);
+    const attendanceStatus=["present","absent","makeup"].includes(String(body.attendanceStatus))?String(body.attendanceStatus):"present";
+    const score=body.score===""||body.score===null||body.score===undefined?null:num(body.score);
+    if(score!==null&&(!Number.isFinite(score)||score<0||score>10))return fail("Điểm đánh giá phải từ 0 đến 10.");
+    await execute("INSERT INTO student_session_reviews (session_id,student_id,attendance_status,score,comment,reviewed_by) VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE attendance_status=VALUES(attendance_status),score=VALUES(score),comment=VALUES(comment),reviewed_by=VALUES(reviewed_by),updated_at=CURRENT_TIMESTAMP",[sessionId,studentId,attendanceStatus,score,text(body.comment),access.user.email]);
+    return json({ok:true});
+  }
+  return fail("Phương thức không được hỗ trợ.",405);
+}
+
+async function classRollApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  const date = method === "GET" ? text(url.searchParams.get("date")) : text(body.date);
+  if (!validDate(date)) return fail("Ngày học không hợp lệ.");
+  if (method === "GET") {
+    const teacherOnly = access.role === "teacher";
+    const sessions = await rows<{sessionId:number;sessionNumber:number;title:string;classId:number;code:string;name:string;room:string;startTime:string;endTime:string;capacity:number}>(
+      `SELECT s.id AS sessionId,s.session_number AS sessionNumber,s.title,c.id AS classId,c.code,c.name,c.room,c.start_time AS startTime,c.end_time AS endTime,c.capacity FROM class_program_sessions s JOIN center_classes c ON c.id=s.class_id WHERE s.lesson_date=? AND c.status='active'${teacherOnly ? " AND c.teacher_id=?" : ""} ORDER BY c.start_time,c.name,s.session_number`,
+      teacherOnly ? [date, access.employeeId] : [date],
+    );
+    if (!sessions.length) return json({ date, classes: [] });
+    const classIds = [...new Set(sessions.map(s => Number(s.classId)))];
+    const sessionIds = sessions.map(s => Number(s.sessionId));
+    const [students, reviews] = await Promise.all([
+      rows<{classId:number;id:number;code:string;fullName:string}>(`SELECT e.class_id AS classId,st.id,st.code,st.full_name AS fullName FROM student_enrollments e JOIN students st ON st.id=e.student_id WHERE e.status='active' AND e.class_id IN (${classIds.map(() => "?").join(",")}) ORDER BY st.full_name`, classIds),
+      rows<{sessionId:number;studentId:number;attendanceStatus:string;comment:string}>(`SELECT session_id AS sessionId,student_id AS studentId,attendance_status AS attendanceStatus,comment FROM student_session_reviews WHERE session_id IN (${sessionIds.map(() => "?").join(",")})`, sessionIds),
+    ]);
+    const classes = sessions.map(session => ({
+      ...session,
+      startTime: String(session.startTime ?? "").slice(0, 5),
+      endTime: String(session.endTime ?? "").slice(0, 5),
+      students: students.filter(student => Number(student.classId) === Number(session.classId)).map(student => {
+        const review = reviews.find(item => Number(item.sessionId) === Number(session.sessionId) && Number(item.studentId) === Number(student.id));
+        return {
+          id: Number(student.id),
+          code: student.code,
+          fullName: student.fullName,
+          status: review?.attendanceStatus ?? "",
+          comment: review?.comment ?? "",
+          saved: Boolean(review),
+        };
+      }),
+    }));
+    return json({ date, classes });
+  }
+  if (method !== "POST") return fail("Phương thức không được hỗ trợ.", 405);
+  const entries = Array.isArray(body.entries) ? body.entries as Body[] : [];
+  if (!entries.length) return fail("Chưa có sĩ số để lưu.");
+  const parsed: {sessionId:number;studentId:number;status:string;comment:string}[] = [];
+  for (const entry of entries) {
+    const sessionId = num(entry.sessionId), studentId = num(entry.studentId), status = text(entry.status);
+    if (!Number.isSafeInteger(sessionId) || sessionId < 1 || !Number.isSafeInteger(studentId) || studentId < 1 || !["present", "absent"].includes(status)) return fail("Sĩ số cần buổi học, học viên và trạng thái có mặt hoặc vắng.");
+    const comment = status === "absent" ? text(entry.comment).slice(0, 2000) : "";
+    parsed.push({ sessionId, studentId, status, comment });
+  }
+  for (const item of parsed) {
+    const session = await row<{classId:number;teacherId:number|null}>("SELECT s.class_id AS classId,c.teacher_id AS teacherId FROM class_program_sessions s JOIN center_classes c ON c.id=s.class_id WHERE s.id=? AND s.lesson_date=? AND c.status='active'", [item.sessionId, date]);
+    if (!session) return fail("Buổi học không thuộc ngày đã chọn.", 404);
+    if (access.role === "teacher" && Number(session.teacherId) !== access.employeeId) return fail("Bạn không được điểm danh lớp này.", 403);
+    if (!await row("SELECT id FROM student_enrollments WHERE student_id=? AND class_id=? AND status='active'", [item.studentId, session.classId])) return fail("Học viên chưa được xếp vào lớp này.", 409);
+  }
+  await transaction(async connection => {
+    for (const item of parsed) await connection.execute("INSERT INTO student_session_reviews (session_id,student_id,attendance_status,comment,reviewed_by) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE attendance_status=VALUES(attendance_status),comment=VALUES(comment),reviewed_by=VALUES(reviewed_by),updated_at=CURRENT_TIMESTAMP", [item.sessionId, item.studentId, item.status, item.comment, access.user.email]);
+  });
+  return json({ ok: true, saved: parsed.length });
+}
+
+async function booksApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  if (method === "GET") {
+    if (!hasPermission(access,"books.view")) return fail("Bạn không có quyền xem kho sách.",403);
+    await execute("CREATE TABLE IF NOT EXISTS book_receipts (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, book_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, unit_cost BIGINT NOT NULL DEFAULT 0, received_on DATE NOT NULL, note VARCHAR(500) NOT NULL DEFAULT '', received_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY book_date (book_id, received_on))");
+    const costColumn=await row("SHOW COLUMNS FROM book_receipts LIKE 'unit_cost'");
+    if(!costColumn) await execute("ALTER TABLE book_receipts ADD COLUMN unit_cost BIGINT NOT NULL DEFAULT 0");
+    const publisherColumn=await row("SHOW COLUMNS FROM center_books LIKE 'publisher'");
+    if(!publisherColumn) await execute("ALTER TABLE center_books ADD COLUMN publisher VARCHAR(255) NOT NULL DEFAULT ''");
+    const month=url.searchParams.get("month")||"";
+    let monthly: unknown[] = [];
+    if (/^\d{4}-\d{2}$/.test(month)) {
+      const start=`${month}-01`;
+      const [year,mon]=month.split("-").map(Number);
+      const end=new Date(Date.UTC(year,mon,1)).toISOString().slice(0,10);
+      monthly=await rows("SELECT b.id,b.title,b.code,(COALESCE(rb.qty,0)-COALESCE(sb.qty,0)) AS opening,COALESCE(ri.qty,0) AS inbound,COALESCE(so.qty,0) AS outbound FROM center_books b LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_receipts WHERE received_on < ? GROUP BY book_id) rb ON rb.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_sales WHERE sold_at < ? GROUP BY book_id) sb ON sb.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_receipts WHERE received_on >= ? AND received_on < ? GROUP BY book_id) ri ON ri.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_sales WHERE sold_at >= ? AND sold_at < ? GROUP BY book_id) so ON so.book_id=b.id HAVING opening<>0 OR inbound<>0 OR outbound<>0 ORDER BY b.title",[start,start,start,end,start,end]);
+    }
+    return json({books:await rows("SELECT id,title,code,publisher,stock,cost_price AS costPrice,sale_price AS salePrice,status FROM center_books ORDER BY title"),sales:await rows("SELECT s.id,s.book_id AS bookId,b.title,s.student_id AS studentId,st.full_name AS studentName,s.quantity,s.unit_price AS unitPrice,s.sold_by AS soldBy,s.sold_at AS soldAt FROM book_sales s JOIN center_books b ON b.id=s.book_id LEFT JOIN students st ON st.id=s.student_id ORDER BY s.id DESC LIMIT 250"),receipts:await rows("SELECT r.id,r.book_id AS bookId,b.title,r.quantity,r.unit_cost AS unitCost,r.received_on AS receivedOn,r.received_by AS receivedBy FROM book_receipts r JOIN center_books b ON b.id=r.book_id ORDER BY r.received_on DESC, r.id DESC LIMIT 100"),monthly});
+  }
+  await execute("CREATE TABLE IF NOT EXISTS book_receipts (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, book_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, unit_cost BIGINT NOT NULL DEFAULT 0, received_on DATE NOT NULL, note VARCHAR(500) NOT NULL DEFAULT '', received_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY book_date (book_id, received_on))");
+  const hasCost=await row("SHOW COLUMNS FROM book_receipts LIKE 'unit_cost'");
+  if(!hasCost) await execute("ALTER TABLE book_receipts ADD COLUMN unit_cost BIGINT NOT NULL DEFAULT 0");
+  const hasPublisher=await row("SHOW COLUMNS FROM center_books LIKE 'publisher'");
+  if(!hasPublisher) await execute("ALTER TABLE center_books ADD COLUMN publisher VARCHAR(255) NOT NULL DEFAULT ''");
+  if (!hasPermission(access,method==="POST"&&(body.action==="sell"||body.action==="receive")?(body.action==="sell"?"books.sell":"books.manage"):"books.manage")) return fail("Bạn không có quyền quản lý sách.",403);
+  if (method === "POST" && body.action === "receive") {
+    const bookId=num(body.bookId), quantity=num(body.quantity), unitCost=num(body.unitCost), receivedOn=text(body.receivedOn);
+    if (!Number.isSafeInteger(bookId)||bookId<1||!Number.isSafeInteger(quantity)||quantity<1||!Number.isSafeInteger(unitCost)||unitCost<0||!/^\d{4}-\d{2}-\d{2}$/.test(receivedOn)) return fail("Hãy nhập số lượng, giá nhập và ngày nhập.");
+    const book=await row("SELECT id FROM center_books WHERE id=?",[bookId]);
+    if(!book)return fail("Không tìm thấy sách.",404);
+    await transaction(async connection=>{
+      await connection.execute("INSERT INTO book_receipts (book_id,quantity,unit_cost,received_on,received_by) VALUES (?,?,?,?,?)",[bookId,quantity,unitCost,receivedOn,access.user.email]);
+      await connection.execute("UPDATE center_books SET stock=stock+? WHERE id=?",[quantity,bookId]);
+    });
+    return json({ok:true},201);
+  }
+  if (method === "POST" && body.action === "sell") {
+    const bookId=num(body.bookId), quantity=num(body.quantity), unitPrice=num(body.unitPrice), studentId=num(body.studentId)||null;
+    if (!Number.isSafeInteger(bookId)||bookId<1||!Number.isSafeInteger(quantity)||quantity<1||!Number.isSafeInteger(unitPrice)||unitPrice<0) return fail("Sách, số lượng hoặc giá bán không hợp lệ.");
+    const book=await row<{stock:number}>("SELECT stock FROM center_books WHERE id=? AND status='active'",[bookId]);
+    if(!book)return fail("Không tìm thấy sách đang bán.",404);
+    if(Number(book.stock)<quantity)return fail("Tồn kho không đủ để bán.",409);
+    await transaction(async connection=>{
+      await connection.execute("UPDATE center_books SET stock=stock-? WHERE id=? AND stock>=?",[quantity,bookId,quantity]);
+      await connection.execute("INSERT INTO book_sales (book_id,student_id,quantity,unit_price,sold_by) VALUES (?,?,?,?,?)",[bookId,studentId,quantity,unitPrice,access.user.email]);
+    });
+    return json({ok:true},201);
+  }
+  if(!hasPermission(access,"books.manage"))return fail("Bạn không có quyền sửa danh mục sách.",403);
+  const title=text(body.title),code=text(body.code),publisher=text(body.publisher),id=num(body.id);
+  if(!title||!code||!publisher)return fail("Hãy nhập mã sách, tên sách và nhà xuất bản.");
+  if(method==="POST") {
+    await execute("INSERT INTO center_books (title,code,publisher,stock,cost_price,sale_price) VALUES (?,?,?,?,?,?)",[title,code,publisher,0,0,0]);
+    return json({ok:true},201);
+  }
+  if(method==="PATCH"&&id>0){await execute("UPDATE center_books SET title=?,code=?,publisher=?,status=? WHERE id=?",[title,code,publisher,body.status==="inactive"?"inactive":"active",id]);return json({ok:true});}
+  return fail("Phương thức không được hỗ trợ.",405);
+}
+
+async function suppliesApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  await execute("CREATE TABLE IF NOT EXISTS office_supplies (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, code VARCHAR(64) NOT NULL DEFAULT '', name VARCHAR(255) NOT NULL, unit VARCHAR(32) NOT NULL DEFAULT 'cái', stock INT NOT NULL DEFAULT 0, status VARCHAR(32) NOT NULL DEFAULT 'active', created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY status (status))");
+  await execute("CREATE TABLE IF NOT EXISTS office_supply_receipts (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, item_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, unit_cost BIGINT NOT NULL DEFAULT 0, received_on DATE NOT NULL, received_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY item_date (item_id, received_on))");
+  await execute("CREATE TABLE IF NOT EXISTS office_supply_issues (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, item_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, issued_on DATE NOT NULL, recipient VARCHAR(255) NOT NULL DEFAULT '', issued_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY item_date (item_id, issued_on))");
+  if (method === "GET") {
+    if (!hasPermission(access,"supplies.view")) return fail("Bạn không có quyền xem văn phòng phẩm.",403);
+    const month=url.searchParams.get("month")||"";
+    let monthly: unknown[] = [];
+    if (/^\d{4}-\d{2}$/.test(month)) {
+      const start=`${month}-01`;
+      const [year,mon]=month.split("-").map(Number);
+      const end=new Date(Date.UTC(year,mon,1)).toISOString().slice(0,10);
+      monthly=await rows("SELECT i.id,i.code,i.name,i.unit,(COALESCE(rb.qty,0)-COALESCE(ib.qty,0)) AS opening,COALESCE(ri.qty,0) AS inbound,COALESCE(oi.qty,0) AS outbound FROM office_supplies i LEFT JOIN (SELECT item_id,SUM(quantity) qty FROM office_supply_receipts WHERE received_on < ? GROUP BY item_id) rb ON rb.item_id=i.id LEFT JOIN (SELECT item_id,SUM(quantity) qty FROM office_supply_issues WHERE issued_on < ? GROUP BY item_id) ib ON ib.item_id=i.id LEFT JOIN (SELECT item_id,SUM(quantity) qty FROM office_supply_receipts WHERE received_on >= ? AND received_on < ? GROUP BY item_id) ri ON ri.item_id=i.id LEFT JOIN (SELECT item_id,SUM(quantity) qty FROM office_supply_issues WHERE issued_on >= ? AND issued_on < ? GROUP BY item_id) oi ON oi.item_id=i.id HAVING opening<>0 OR inbound<>0 OR outbound<>0 ORDER BY i.name",[start,start,start,end,start,end]);
+    }
+    return json({
+      items: await rows("SELECT id,code,name,unit,stock,status FROM office_supplies ORDER BY name"),
+      receipts: await rows("SELECT r.id,r.item_id AS itemId,i.name,r.quantity,r.unit_cost AS unitCost,r.received_on AS receivedOn,r.received_by AS receivedBy FROM office_supply_receipts r JOIN office_supplies i ON i.id=r.item_id ORDER BY r.received_on DESC, r.id DESC LIMIT 100"),
+      issues: await rows("SELECT s.id,s.item_id AS itemId,i.name,s.quantity,s.issued_on AS issuedOn,s.recipient,s.issued_by AS issuedBy FROM office_supply_issues s JOIN office_supplies i ON i.id=s.item_id ORDER BY s.issued_on DESC, s.id DESC LIMIT 100"),
+      monthly,
+    });
+  }
+  if (method === "POST" && body.action === "receive") {
+    if (!hasPermission(access,"supplies.receive")) return fail("Bạn không có quyền nhập văn phòng phẩm.",403);
+    const itemId=num(body.itemId), quantity=num(body.quantity), unitCost=num(body.unitCost), receivedOn=text(body.receivedOn);
+    if (!Number.isSafeInteger(itemId)||itemId<1||!Number.isSafeInteger(quantity)||quantity<1||!Number.isSafeInteger(unitCost)||unitCost<0||!/^\d{4}-\d{2}-\d{2}$/.test(receivedOn)) return fail("Hãy nhập số lượng, giá nhập và ngày nhập.");
+    if (!await row("SELECT id FROM office_supplies WHERE id=?",[itemId])) return fail("Không tìm thấy mặt hàng.",404);
+    await transaction(async connection=>{
+      await connection.execute("INSERT INTO office_supply_receipts (item_id,quantity,unit_cost,received_on,received_by) VALUES (?,?,?,?,?)",[itemId,quantity,unitCost,receivedOn,access.user.email]);
+      await connection.execute("UPDATE office_supplies SET stock=stock+? WHERE id=?",[quantity,itemId]);
+    });
+    return json({ok:true},201);
+  }
+  if (method === "POST" && body.action === "issue") {
+    if (!hasPermission(access,"supplies.issue")) return fail("Bạn không có quyền xuất văn phòng phẩm.",403);
+    const itemId=num(body.itemId), quantity=num(body.quantity), issuedOn=text(body.issuedOn), recipient=text(body.recipient);
+    if (!Number.isSafeInteger(itemId)||itemId<1||!Number.isSafeInteger(quantity)||quantity<1||!/^\d{4}-\d{2}-\d{2}$/.test(issuedOn)) return fail("Hãy nhập số lượng và ngày xuất.");
+    const item=await row<{stock:number;status:string}>("SELECT stock,status FROM office_supplies WHERE id=?",[itemId]);
+    if (!item||item.status!=="active") return fail("Không tìm thấy mặt hàng đang dùng.",404);
+    if (Number(item.stock)<quantity) return fail("Tồn kho không đủ để xuất.",409);
+    await transaction(async connection=>{
+      await connection.execute("UPDATE office_supplies SET stock=stock-? WHERE id=? AND stock>=?",[quantity,itemId,quantity]);
+      await connection.execute("INSERT INTO office_supply_issues (item_id,quantity,issued_on,recipient,issued_by) VALUES (?,?,?,?,?)",[itemId,quantity,issuedOn,recipient,access.user.email]);
+    });
+    return json({ok:true},201);
+  }
+  if (!hasPermission(access,"supplies.manage")) return fail("Bạn không có quyền sửa danh mục văn phòng phẩm.",403);
+  const name=text(body.name), code=text(body.code), unit=text(body.unit)||"cái", id=num(body.id);
+  if (!name) return fail("Hãy nhập tên văn phòng phẩm.");
+  if (method==="POST") { await execute("INSERT INTO office_supplies (code,name,unit) VALUES (?,?,?)",[code,name,unit]); return json({ok:true},201); }
+  if (method==="PATCH"&&id>0) { await execute("UPDATE office_supplies SET code=?,name=?,unit=?,status=? WHERE id=?",[code,name,unit,body.status==="inactive"?"inactive":"active",id]); return json({ok:true}); }
+  return fail("Phương thức không được hỗ trợ.",405);
+}
+
+async function revenueReport(access: CenterAccess, url: URL) {
+  if(!hasPermission(access,"revenue.view"))return fail("Bạn không có quyền xem báo cáo doanh thu.",403);
+  const month=url.searchParams.get("month")||dateInVietnam().slice(0,7);
+  if(!/^\\d{4}-\\d{2}$/.test(month))return fail("Tháng báo cáo không hợp lệ.");
+  const tuition=await rows("SELECT COALESCE(tr.class_id,a.class_id) AS classId,c.name AS className,tr.paid_by_name AS employeeName,DATE_FORMAT(tr.paid_at,'%Y-%m-%d') AS paidDate,DATE_FORMAT(tr.paid_at,'%Y-%m') AS paidMonth,COUNT(*) AS receipts,SUM(tr.final_amount) AS revenue FROM tuition_records tr LEFT JOIN student_admissions a ON a.tuition_record_id=tr.id LEFT JOIN center_classes c ON c.id=COALESCE(tr.class_id,a.class_id) WHERE tr.status='paid' AND DATE_FORMAT(tr.paid_at,'%Y-%m')=? GROUP BY COALESCE(tr.class_id,a.class_id),c.name,tr.paid_by_name,DATE(tr.paid_at) ORDER BY paidDate DESC,c.name,tr.paid_by_name",[month]);
+  const books=await row("SELECT COALESCE(SUM(s.quantity*s.unit_price),0) AS revenue,COALESCE(SUM(s.quantity*(s.unit_price-b.cost_price)),0) AS grossProfit FROM book_sales s JOIN center_books b ON b.id=s.book_id WHERE DATE_FORMAT(s.sold_at,'%Y-%m')=?",[month]);
+  return json({month,tuition,bookRevenue:books?.revenue??0,bookGrossProfit:books?.grossProfit??0});
+}
+
+async function workAssignmentsApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  const base = "SELECT w.id,w.employee_id AS employeeId,e.full_name AS employeeName,e.position,w.class_id AS classId,c.name AS className,w.work_date AS workDate,w.start_time AS startTime,w.end_time AS endTime,w.assignment_type AS assignmentType,w.note FROM work_assignments w JOIN employees e ON e.id=w.employee_id LEFT JOIN center_classes c ON c.id=w.class_id";
+  if(method==="GET") {
+    const month=url.searchParams.get("month");
+    if(month) {
+      const match=/^(\d{4})-(\d{2})$/.exec(month);
+      if(!match||Number(match[2])<1||Number(match[2])>12)return fail("Tháng làm việc không hợp lệ.");
+      const nextMonth=Number(match[2])===12?`${Number(match[1])+1}-01`:`${match[1]}-${String(Number(match[2])+1).padStart(2,"0")}`;
+      const start=`${month}-01`;
+      const assignments=access.role==="teacher"
+        ? await rows(`${base} WHERE w.employee_id=? AND w.work_date>=? AND w.work_date<? ORDER BY w.work_date,w.start_time`,[access.employeeId,start,nextMonth+"-01"])
+        : await rows(`${base} WHERE w.work_date>=? AND w.work_date<? ORDER BY w.work_date,w.start_time,e.full_name`,[start,nextMonth+"-01"]);
+      return json({assignments,month});
+    }
+    const date=url.searchParams.get("date")||dateInVietnam();
+    if(!validDate(date))return fail("Ngày làm việc không hợp lệ.");
+    const assignments=access.role==="teacher"
+      ? await rows(`${base} WHERE w.employee_id=? AND w.work_date=? ORDER BY w.start_time`,[access.employeeId,date])
+      : await rows(`${base} WHERE w.work_date=? ORDER BY w.start_time,e.full_name`,[date]);
+    return json({assignments,date});
+  }
+  if(!hasPermission(access,"work_schedule.manage"))return fail("Bạn không có quyền phân công lịch làm việc.",403);
+  if(method==="POST"&&Array.isArray(body.assignments)) {
+    const items=body.assignments as Body[];
+    if(!items.length)return fail("Hãy chọn ít nhất một ngày để phân công.");
+    const staged=new Set<string>();
+    const parsed: {employeeId:number;classId:number|null;workDate:string;startTime:string;endTime:string;assignmentType:string;note:string}[]=[];
+    for(const item of items) {
+      const employeeId=num(item.employeeId),classId=num(item.classId)||null,workDate=text(item.workDate),startTime=text(item.startTime),endTime=text(item.endTime),assignmentType=text(item.assignmentType),note=text(item.note);
+      if(!Number.isSafeInteger(employeeId)||employeeId<1||!validDate(workDate)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime)||startTime>=endTime||!["consulting","assistant","lead_teacher"].includes(assignmentType))return fail("Kiểm tra nhân viên, ngày, giờ và loại công việc.");
+      if(!await row("SELECT id FROM employees WHERE id=? AND status='active'",[employeeId]))return fail("Nhân viên không tồn tại hoặc đã ngừng hoạt động.");
+      if(classId&&!await row("SELECT id FROM center_classes WHERE id=? AND status='active'",[classId]))return fail("Lớp học không tồn tại hoặc đã tạm ngưng.");
+      const key=employeeId+"|"+workDate;
+      if(staged.has(key+"|"+startTime+"|"+endTime))return fail("Ngày được chọn bị trùng phân công.");
+      if(await row("SELECT id FROM work_assignments WHERE employee_id=? AND work_date=? AND start_time<? AND end_time>? LIMIT 1",[employeeId,workDate,endTime,startTime]))return fail("Nhân viên đã có phân công trùng giờ vào ngày "+workDate+".",409);
+      if(parsed.some(a=>a.employeeId===employeeId&&a.workDate===workDate&&a.startTime<endTime&&a.endTime>startTime))return fail("Các ngày được chọn có phân công trùng giờ vào ngày "+workDate+".",409);
+      staged.add(key+"|"+startTime+"|"+endTime);parsed.push({employeeId,classId,workDate,startTime,endTime,assignmentType,note});
+    }
+    const ids:number[]=[];
+    await transaction(async connection=>{for(const item of parsed){const[result]=await connection.execute("INSERT INTO work_assignments (employee_id,class_id,work_date,start_time,end_time,assignment_type,note,assigned_by) VALUES (?,?,?,?,?,?,?,?)",[item.employeeId,item.classId,item.workDate,item.startTime,item.endTime,item.assignmentType,item.note,access.user.email]);ids.push(Number((result as {insertId:number}).insertId));}});
+    return json({ids},201);
+  }
+  const id=num(body.id), employeeId=num(body.employeeId), classId=num(body.classId)||null, workDate=text(body.workDate), startTime=text(body.startTime), endTime=text(body.endTime), assignmentType=text(body.assignmentType), note=text(body.note);
+  if(method==="PATCH"&&body.action==="delete") {if(!Number.isSafeInteger(id)||id<1)return fail("Thiếu lịch làm việc.");await execute("DELETE FROM work_assignments WHERE id=?",[id]);return json({ok:true});}
+  if(!Number.isSafeInteger(employeeId)||employeeId<1||!validDate(workDate)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime)||startTime>=endTime||!["consulting","assistant","lead_teacher"].includes(assignmentType))return fail("Kiểm tra nhân viên, ngày, giờ và loại công việc.");
+  if(!await row("SELECT id FROM employees WHERE id=? AND status='active'",[employeeId]))return fail("Nhân viên không tồn tại hoặc đã ngừng hoạt động.");
+  if(classId&&!await row("SELECT id FROM center_classes WHERE id=? AND status='active'",[classId]))return fail("Lớp học không tồn tại hoặc đã tạm ngưng.");
+  const overlap=await row("SELECT id FROM work_assignments WHERE employee_id=? AND work_date=? AND start_time<? AND end_time>? AND id<>? LIMIT 1",[employeeId,workDate,endTime,startTime,id||0]);
+  if(overlap)return fail("Nhân viên đã có phân công trùng giờ trong ngày.",409);
+  if(method==="POST") {const result=await execute("INSERT INTO work_assignments (employee_id,class_id,work_date,start_time,end_time,assignment_type,note,assigned_by) VALUES (?,?,?,?,?,?,?,?)",[employeeId,classId,workDate,startTime,endTime,assignmentType,note,access.user.email]);return json({id:result.insertId},201);}
+  if(method==="PATCH"&&Number.isSafeInteger(id)&&id>0) {await execute("UPDATE work_assignments SET employee_id=?,class_id=?,work_date=?,start_time=?,end_time=?,assignment_type=?,note=? WHERE id=?",[employeeId,classId,workDate,startTime,endTime,assignmentType,note,id]);return json({ok:true});}
+  return fail("Phương thức không được hỗ trợ.",405);
+}
+
+async function handle(request: Request) {
+  const url = new URL(request.url);
+  const resource = url.pathname.replace(/^\/api\/?/, "");
+  const method = request.method.toUpperCase();
+  const access = await accessFor(request);
+  if (isAccessResponse(access)) return access;
+  const body = method === "GET" ? {} : await bodyOf(request);
+  const permission = requiredPermission(resource,method,body);
+  if(permission&&!hasPermission(access,permission))return fail("Vai trò của bạn chưa được cấp quyền cho chức năng này.",403);
+
+  try {
+    if (resource === "permissions") return await permissionsApi(access,method,body);
+    if (resource === "dashboard" && method === "GET") return await dashboard(access);
+    if (resource === "students") return await studentsApi(access,method,body);
+    if (resource === "employees") return await employeesApi(access,method,body);
+    if (resource === "courses") return await coursesApi(access,method,body);
+    if (resource === "classes") return await classesApi(access,method,body);
+    if (resource === "attendance") return await attendanceApi(access,method,body,url);
+    if (resource === "attendance/report" && method === "GET") return await attendanceReport(access,url);
+    if (resource === "users") return await usersApi(access,method,body);
+    if (resource === "tuition") return await tuitionApi(access,method,body);
+    if (resource === "admissions") return await admissionsApi(access,method,body);
+    if (resource === "class-program") return await classProgramApi(access,method,body,url);
+    if (resource === "class-roll") return await classRollApi(access,method,body,url);
+    if (resource === "books") return await booksApi(access,method,body,url);
+    if (resource === "supplies") return await suppliesApi(access,method,body,url);
+    if (resource === "reports/revenue" && method === "GET") return await revenueReport(access,url);
+    if (resource === "work-assignments") return await workAssignmentsApi(access,method,body,url);
+    return fail("Không tìm thấy API hoặc phương thức không được hỗ trợ.", 404);
+  } catch (error) {
+    console.error("Center API error", error);
+    return fail("Không thể xử lý yêu cầu. Vui lòng kiểm tra dữ liệu và thử lại.", 500);
+  }
+}
+
+export const GET = handle;
+export const POST = handle;
+export const PATCH = handle;
+export const DELETE = handle;

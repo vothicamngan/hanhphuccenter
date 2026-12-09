@@ -1,0 +1,47 @@
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { createConnection } from "mysql2/promise";
+
+export async function updateSchema() {
+  const connectionUrl = process.env.MYSQL_ADMIN_URL || process.env.MYSQL_URL;
+  if (!connectionUrl) {
+    process.stdout.write("Bỏ qua cập nhật bảng: chưa có MYSQL_URL.\n");
+    return;
+  }
+  const schema = await readFile(new URL("../db/schema.sql", import.meta.url), "utf8");
+  const statements = schema.split(";").map((statement) => statement.trim()).filter(Boolean);
+  const connection = await createConnection(connectionUrl);
+  try {
+    for (const statement of statements) await connection.query(statement);
+    const migrations = [
+      ["courses", "billing_unit", "VARCHAR(16) NOT NULL DEFAULT 'month'"],
+      ["courses", "lesson_count", "INT NOT NULL DEFAULT 0"],
+      ["center_classes", "care_employee_id", "BIGINT UNSIGNED NULL"],
+      ["class_program_sessions", "class_review", "VARCHAR(2000) NOT NULL DEFAULT ''"],
+      ["tuition_records", "class_id", "BIGINT UNSIGNED NULL"],
+      ["tuition_records", "payment_period", "VARCHAR(16) NOT NULL DEFAULT 'month'"],
+      ["tuition_records", "paid_by", "VARCHAR(320) NULL"],
+      ["tuition_records", "paid_by_name", "VARCHAR(255) NULL"],
+      ["student_admissions", "referrer_employee_id", "BIGINT UNSIGNED NULL"],
+      ["student_admissions", "commission_percent", "DECIMAL(5,2) NOT NULL DEFAULT 0"],
+      ["center_books", "publisher", "VARCHAR(255) NOT NULL DEFAULT ''"],
+      ["book_receipts", "unit_cost", "BIGINT NOT NULL DEFAULT 0"],
+      ["center_role_permissions", "name", "VARCHAR(80) NOT NULL DEFAULT ''"],
+    ];
+    for (const [table, column, definition] of migrations) {
+      const [found] = await connection.query("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=? LIMIT 1", [table, column]);
+      if (found.length === 0) await connection.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);
+    }
+    process.stdout.write(`Đã cập nhật ${statements.length} bảng.\n`);
+  } finally {
+    await connection.end();
+  }
+}
+
+const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (invokedDirectly) {
+  updateSchema().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}

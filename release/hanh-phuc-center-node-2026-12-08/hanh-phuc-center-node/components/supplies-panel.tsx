@@ -1,0 +1,85 @@
+"use client";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { PackagePlus, RefreshCw, X } from "lucide-react";
+
+type Item = { id: number; code: string; name: string; unit: string; stock: number; status: string };
+type Receipt = { id: number; name: string; quantity: number; unitCost: number; receivedOn: string; receivedBy: string };
+type Issue = { id: number; name: string; quantity: number; issuedOn: string; recipient: string; issuedBy: string };
+type MonthlyRow = { id: number; code: string; name: string; unit: string; opening: number; inbound: number; outbound: number };
+const input = "h-10 w-full rounded-lg border border-[#e8dfe3] bg-white px-3 text-sm outline-none focus:border-[#c77682]";
+const money = (n: number) => `${new Intl.NumberFormat("vi-VN").format(Number(n) || 0)} ₫`;
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const config = (window as Window & { HP_CENTER_CONFIG?: { restUrl: string; nonce: string } }).HP_CENTER_CONFIG;
+  const endpoint = config ? `${config.restUrl.replace(/\/$/u, "")}${url.replace(/^\/api(?=\/|$)/u, "")}` : url;
+  const response = await fetch(endpoint, { ...init, headers: { "Content-Type": "application/json", ...(config ? { "X-WP-Nonce": config.nonce } : {}), ...(init?.headers ?? {}) }, cache: "no-store" });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || body.message || "Không thể xử lý yêu cầu.");
+  return body as T;
+}
+
+export default function SuppliesPanel({ mode, canManage }: { mode: "catalog" | "receive" | "issue"; canManage: boolean }) {
+  const [items, setItems] = useState<Item[]>([]);
+  const [receipts, setReceipts] = useState<Receipt[]>([]);
+  const [issues, setIssues] = useState<Issue[]>([]);
+  const [monthly, setMonthly] = useState<MonthlyRow[]>([]);
+  const [tab, setTab] = useState<"stock" | "month">("stock");
+  const [month, setMonth] = useState(() => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit" }).format(new Date()).slice(0, 7));
+  const [editor, setEditor] = useState<Item | "new" | null>(null);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const active = useMemo(() => items.filter(item => item.status !== "inactive"), [items]);
+
+  const reload = useCallback(async () => {
+    try {
+      const data = await request<{ items: Item[]; receipts: Receipt[]; issues: Issue[]; monthly?: MonthlyRow[] }>(mode === "catalog" ? `/api/supplies?month=${encodeURIComponent(month)}` : "/api/supplies");
+      setItems(data.items); setReceipts(data.receipts); setIssues(data.issues); setMonthly(data.monthly ?? []);
+    } catch (err) { setError(err instanceof Error ? err.message : "Không thể tải văn phòng phẩm."); }
+  }, [mode, month]);
+  useEffect(() => { void reload(); }, [reload]);
+
+  async function saveItem(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true); setError("");
+    const data = Object.fromEntries(new FormData(event.currentTarget).entries());
+    const editing = editor && editor !== "new" ? editor : null;
+    try {
+      await request("/api/supplies", { method: editing ? "PATCH" : "POST", body: JSON.stringify({ id: editing?.id, name: data.name, code: data.code, unit: data.unit, status: editing?.status ?? "active" }) });
+      setEditor(null); setMessage(editing ? "Đã cập nhật mặt hàng." : "Đã thêm vào danh mục."); await reload();
+    } catch (err) { setError(err instanceof Error ? err.message : "Không thể lưu."); }
+    finally { setBusy(false); }
+  }
+  async function post(event: FormEvent<HTMLFormElement>, action: "receive" | "issue") {
+    event.preventDefault();
+    const form = event.currentTarget;
+    setBusy(true); setError("");
+    const data = Object.fromEntries(new FormData(form).entries());
+    try {
+      await request("/api/supplies", { method: "POST", body: JSON.stringify({ action, ...data, itemId: Number(data.itemId), quantity: Number(data.quantity), unitCost: Number(data.unitCost || 0) }) });
+      form.reset(); setMessage(action === "receive" ? "Đã ghi phiếu nhập." : "Đã ghi phiếu xuất."); await reload();
+    } catch (err) { setError(err instanceof Error ? err.message : "Không thể ghi phiếu."); }
+    finally { setBusy(false); }
+  }
+  async function toggle(item: Item) {
+    try { await request("/api/supplies", { method: "PATCH", body: JSON.stringify({ ...item, status: item.status === "inactive" ? "active" : "inactive" }) }); await reload(); }
+    catch (err) { setError(err instanceof Error ? err.message : "Không thể cập nhật trạng thái."); }
+  }
+
+  const alerts = <>{error && <p role="alert" className="rounded-xl bg-[#fff4f4] p-3 text-sm text-[#a23848]">{error}</p>}{message && <p role="status" className="rounded-xl bg-[#edf7f0] p-3 text-sm text-[#347958]">{message}</p>}</>;
+  if (mode === "receive") return <div className="space-y-5">{alerts}<form onSubmit={event => void post(event, "receive")} className="grid gap-3 rounded-2xl border border-[#eee7ea] bg-white p-5 sm:grid-cols-2 lg:grid-cols-4"><label className="grid gap-1 text-xs font-semibold sm:col-span-2">Mặt hàng<select name="itemId" required className={input} defaultValue=""><option value="" disabled>Chọn trong danh mục</option>{active.map(item => <option key={item.id} value={item.id}>{item.code ? `${item.code} · ` : ""}{item.name} · tồn {item.stock} {item.unit}</option>)}</select></label><label className="grid gap-1 text-xs font-semibold">Số lượng<input name="quantity" type="number" min="1" required defaultValue="1" className={input}/></label><label className="grid gap-1 text-xs font-semibold">Giá nhập<input name="unitCost" type="number" min="0" required className={input}/></label><label className="grid gap-1 text-xs font-semibold">Ngày nhập<input name="receivedOn" type="date" required className={input}/></label><button disabled={!canManage || busy || !active.length} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-[#871827] text-xs font-semibold text-white disabled:opacity-50 sm:col-span-2 lg:col-span-4"><PackagePlus size={15}/>Ghi phiếu nhập</button></form><Moves title="Phiếu nhập gần đây" rows={receipts.map(row => ({ id: row.id, date: row.receivedOn, name: row.name, quantity: row.quantity, extra: money(row.unitCost), who: row.receivedBy }))} extraLabel="GIÁ NHẬP"/></div>;
+  if (mode === "issue") return <div className="space-y-5">{alerts}<form onSubmit={event => void post(event, "issue")} className="grid gap-3 rounded-2xl border border-[#eee7ea] bg-white p-5 sm:grid-cols-2 lg:grid-cols-4"><label className="grid gap-1 text-xs font-semibold sm:col-span-2">Mặt hàng<select name="itemId" required className={input} defaultValue=""><option value="" disabled>Chọn trong danh mục</option>{active.map(item => <option key={item.id} value={item.id} disabled={item.stock < 1}>{item.code ? `${item.code} · ` : ""}{item.name} · còn {item.stock} {item.unit}</option>)}</select></label><label className="grid gap-1 text-xs font-semibold">Số lượng<input name="quantity" type="number" min="1" required defaultValue="1" className={input}/></label><label className="grid gap-1 text-xs font-semibold">Ngày xuất<input name="issuedOn" type="date" required className={input}/></label><label className="grid gap-1 text-xs font-semibold sm:col-span-2">Người nhận<input name="recipient" className={input} placeholder="Bộ phận hoặc người nhận"/></label><button disabled={!canManage || busy || !active.some(item => item.stock > 0)} className="h-10 rounded-lg bg-[#871827] text-xs font-semibold text-white disabled:opacity-50 sm:col-span-2 lg:col-span-4">Ghi phiếu xuất</button></form><Moves title="Phiếu xuất gần đây" rows={issues.map(row => ({ id: row.id, date: row.issuedOn, name: row.name, quantity: row.quantity, extra: row.recipient || "—", who: row.issuedBy }))} extraLabel="NGƯỜI NHẬN"/></div>;
+
+  const editing = editor && editor !== "new" ? editor : null;
+  const rows = tab === "month" ? monthly.map(row => ({ ...row, closing: Number(row.opening) + Number(row.inbound) - Number(row.outbound) })) : [];
+  return <div className="space-y-5">{alerts}
+    <div className="flex gap-2"><button onClick={() => setTab("stock")} className={`rounded-xl px-4 py-2.5 text-sm font-semibold ${tab === "stock" ? "bg-[#871827] text-white" : "border bg-white"}`}>Danh mục</button><button onClick={() => setTab("month")} className={`rounded-xl px-4 py-2.5 text-sm font-semibold ${tab === "month" ? "bg-[#871827] text-white" : "border bg-white"}`}>Báo cáo tồn</button>{canManage && tab === "stock" && <button onClick={() => setEditor("new")} className="ml-auto h-10 rounded-lg bg-[#871827] px-3 text-xs font-semibold text-white">Thêm mặt hàng</button>}</div>
+    {tab === "month" ? <section className="overflow-hidden rounded-2xl border border-[#eee7ea] bg-white"><header className="flex items-center justify-between border-b px-5 py-4"><h2 className="font-bold">Tồn văn phòng phẩm theo tháng</h2><input type="month" value={month} onChange={event => setMonth(event.target.value)} className={input + " w-40"}/></header>{rows.length ? <div className="overflow-x-auto"><table className="w-full min-w-[720px] text-left text-sm"><thead className="bg-[#fcfafb] text-[10px] font-bold text-[#9b8790]"><tr><th className="px-5 py-3">MẶT HÀNG</th><th className="px-3 py-3 text-right">TỒN ĐẦU</th><th className="px-3 py-3 text-right">NHẬP</th><th className="px-3 py-3 text-right">XUẤT</th><th className="px-5 py-3 text-right">TỒN CUỐI</th></tr></thead><tbody>{rows.map(row => <tr key={row.id} className="border-t"><td className="px-5 py-3"><span className="font-semibold">{row.name}</span><span className="mt-1 block text-[11px] text-[#96848d]">{row.code || "Chưa có mã"} · {row.unit}</span></td><td className="px-3 py-3 text-right">{row.opening}</td><td className="px-3 py-3 text-right">{row.inbound}</td><td className="px-3 py-3 text-right">{row.outbound}</td><td className="px-5 py-3 text-right font-semibold">{row.closing}</td></tr>)}</tbody></table></div> : <p className="p-8 text-center text-sm text-[#887780]">Tháng này chưa có phiếu nhập hoặc phiếu xuất.</p>}</section>
+    : <section className="overflow-hidden rounded-2xl border border-[#eee7ea] bg-white"><header className="flex justify-end border-b px-5 py-3"><button onClick={() => void reload()} aria-label="Tải lại" className="grid size-9 place-items-center rounded-lg border"><RefreshCw size={14}/></button></header>{items.length ? <div className="overflow-x-auto"><table className="w-full min-w-[680px] text-left text-sm"><thead className="bg-[#fcfafb] text-[10px] font-bold text-[#9b8790]"><tr><th className="px-5 py-3">MÃ</th><th className="px-3 py-3">TÊN</th><th className="px-3 py-3">ĐƠN VỊ</th><th className="px-3 py-3 text-right">TỒN</th><th className="px-3 py-3">TRẠNG THÁI</th>{canManage && <th className="px-5 py-3 text-right">THAO TÁC</th>}</tr></thead><tbody>{items.map(item => <tr key={item.id} className="border-t"><td className="px-5 py-3 font-semibold">{item.code || "—"}</td><td className="px-3 py-3">{item.name}</td><td className="px-3 py-3">{item.unit}</td><td className="px-3 py-3 text-right font-bold">{item.stock}</td><td className="px-3 py-3">{item.status === "inactive" ? "Ngưng" : item.stock <= 0 ? "Hết" : "Đang dùng"}</td>{canManage && <td className="px-5 py-3 text-right"><button onClick={() => setEditor(item)} className="px-2 py-1 text-xs font-semibold">Sửa</button><button onClick={() => void toggle(item)} className="px-2 py-1 text-xs font-semibold text-[#84737b]">{item.status === "inactive" ? "Mở lại" : "Ngưng"}</button></td>}</tr>)}</tbody></table></div> : <p className="p-8 text-center text-sm text-[#887780]">Chưa có văn phòng phẩm.</p>}</section>}
+    {editor && <div className="fixed inset-0 z-50 grid place-items-center bg-[#24151d]/45 p-4" onMouseDown={event => { if (event.target === event.currentTarget) setEditor(null); }}><form onSubmit={saveItem} className="w-full max-w-md space-y-3 rounded-2xl bg-white p-5"><div className="flex justify-between"><h2 className="font-bold">{editing ? "Sửa mặt hàng" : "Thêm mặt hàng"}</h2><button type="button" onClick={() => setEditor(null)} aria-label="Đóng"><X size={18}/></button></div><label className="grid gap-1 text-xs font-semibold">Mã<input name="code" defaultValue={editing?.code} className={input}/></label><label className="grid gap-1 text-xs font-semibold">Tên<input name="name" required defaultValue={editing?.name} className={input}/></label><label className="grid gap-1 text-xs font-semibold">Đơn vị<input name="unit" required defaultValue={editing?.unit ?? "cái"} className={input}/></label><button disabled={busy} className="h-10 w-full rounded-lg bg-[#871827] text-sm font-semibold text-white">Lưu danh mục</button></form></div>}
+  </div>;
+}
+
+function Moves({ title, rows, extraLabel }: { title: string; extraLabel: string; rows: Array<{ id: number; date: string; name: string; quantity: number; extra: string; who: string }> }) {
+  return <section className="overflow-hidden rounded-2xl border border-[#eee7ea] bg-white"><header className="border-b px-5 py-4"><h2 className="font-bold">{title}</h2></header>{rows.length ? <div className="overflow-x-auto"><table className="w-full min-w-[680px] text-left text-sm"><thead className="bg-[#fcfafb] text-[10px] font-bold text-[#9b8790]"><tr><th className="px-5 py-3">NGÀY</th><th className="px-3 py-3">MẶT HÀNG</th><th className="px-3 py-3 text-right">SỐ LƯỢNG</th><th className="px-3 py-3">{extraLabel}</th><th className="px-5 py-3">NGƯỜI GHI</th></tr></thead><tbody>{rows.map(row => <tr key={row.id} className="border-t"><td className="px-5 py-3">{new Date(`${String(row.date).slice(0, 10)}T12:00:00`).toLocaleDateString("vi-VN")}</td><td className="px-3 py-3 font-semibold">{row.name}</td><td className="px-3 py-3 text-right">{row.quantity}</td><td className="px-3 py-3">{row.extra}</td><td className="px-5 py-3 text-[#96848d]">{row.who}</td></tr>)}</tbody></table></div> : <p className="p-8 text-center text-sm text-[#887780]">Chưa có phiếu.</p>}</section>;
+}
