@@ -285,7 +285,7 @@ export default function CenterApp({userName,userEmail,role,permissions,signOutHr
         {screen==="Khóa học"&&<CoursePanel canManage={permissions.includes("courses.manage")}/>}
         {screen==="Người dùng"&&isAdmin&&<UsersPanel rows={centerUsers} roles={rolePermissions} currentEmail={userEmail} onToggle={row=>void updateCenterUser(row,{status:row.status==="active"?"inactive":"active"})} onRole={(row,nextRole)=>void updateCenterUser(row,{role:nextRole})}/>}
         {screen==="Phân quyền"&&isAdmin&&<RolePermissionsPanel roles={rolePermissions} busy={busy} onSave={saveRolePermissions} onCreate={createRole}/>}
-        {screen==="Học phí"&&<TuitionPanel canUndoPaid={isAdmin||role==="manager"} canManage={permissions.includes("tuition.manage")}/>}
+        {screen==="Học phí"&&<TuitionPanel userName={userName} canUndoPaid={isAdmin||role==="manager"} canManage={permissions.includes("tuition.manage")} canDelete={isAdmin}/>}
         {screen==="Tiếp nhận"&&<ReceptionPanel onOpenTuition={()=>goTo("Học phí")}/>}
         {screen==="Danh mục sách"&&<BooksPanel mode="catalog" canManage={permissions.includes("books.manage")} canSell={false}/>}
         {screen==="Nhập sách"&&<BooksPanel mode="receive" canManage={permissions.includes("books.manage")} canSell={false}/>}
