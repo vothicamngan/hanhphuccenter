@@ -1,16 +1,16 @@
 name: Build & Deploy
 
 # Push lên main: build trên GitHub rồi đưa bản build lên server (server 2GB RAM không tự build).
-# Pull request: chỉ build để kiểm tra, không deploy.
+# Push lên develop và pull request: chỉ build để kiểm tra, không deploy.
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: deploy-production
+  group: ci-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -44,7 +44,7 @@ jobs:
         run: pnpm exec next build
 
       - name: Đóng gói bản build
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           tar -czf "$RUNNER_TEMP/app.tgz" \
             --exclude=./.git --exclude=./node_modules --exclude=./.next/cache \
@@ -53,7 +53,7 @@ jobs:
           ls -lh "$RUNNER_TEMP/app.tgz"
 
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           name: app
           path: ${{ runner.temp }}/app.tgz
@@ -61,7 +61,7 @@ jobs:
 
   deploy:
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: production
     steps:

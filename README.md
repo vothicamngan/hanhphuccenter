@@ -35,6 +35,6 @@ corepack pnpm start
 
 ## CI/CD (GitHub Actions)
 
-`.github/workflows/deploy.yml`: mỗi lần push lên `main`, GitHub build bản production rồi gửi lên server qua SSH. `scripts/deploy-server.sh` giải nén vào thư mục mới, giữ `.env.local` của server, cài thư viện, đổi thư mục `/opt/hanhphuc` rồi `pm2 restart hanhphuc`. Nếu app không trả HTTP 200, script tự quay lại bản trước (bản trước lưu ở `/opt/hanhphuc-prev`). Pull request chỉ build để kiểm tra, không deploy.
+`.github/workflows/deploy.yml`: mỗi lần push lên `main`, GitHub build bản production rồi gửi lên server qua SSH. `scripts/deploy-server.sh` giải nén vào thư mục mới, giữ `.env.local` của server, cài thư viện, đổi thư mục `/opt/hanhphuc` rồi `pm2 restart hanhphuc`. Nếu app không trả HTTP 200, script tự quay lại bản trước (bản trước lưu ở `/opt/hanhphuc-prev`). Push lên `develop` và pull request chỉ build để kiểm tra, không deploy.
 
 Secrets cần có trong repo (Settings → Secrets and variables → Actions): `SSH_HOST`, `SSH_USER`, `SSH_PRIVATE_KEY`, `SSH_KNOWN_HOSTS`, và `SSH_PORT` nếu SSH không chạy ở cổng 22.
