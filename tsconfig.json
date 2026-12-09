@@ -39,6 +39,8 @@
     "node_modules",
     "wordpress-plugin",
     "php-ui",
-    "vite.wordpress.config.ts"
+    "vite.wordpress.config.ts",
+    "release",
+    ".tmp"
   ]
 }
