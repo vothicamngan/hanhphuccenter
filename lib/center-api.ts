@@ -12,17 +12,18 @@ export async function getCenterAccess(): Promise<{ access: CenterAccess | null; 
 
   const adminEmail = process.env.CENTER_ADMIN_EMAIL?.trim().toLowerCase();
   if (adminEmail && user.email === adminEmail) {
-    await execute("INSERT INTO center_users (email, full_name, role, status) VALUES (?, ?, 'admin', 'active') ON DUPLICATE KEY UPDATE full_name = VALUES(full_name), role = 'admin', status = 'active'", [user.email, user.displayName]);
+    await execute("INSERT INTO center_users (email, full_name, role, status) VALUES (?, ?, 'admin', 'active') ON DUPLICATE KEY UPDATE role = 'admin', status = 'active'", [user.email, user.displayName]);
   }
 
-  const account = await row<CenterUserRow>("SELECT email, role, employee_id AS employeeId, status FROM center_users WHERE email = ? LIMIT 1", [user.email]);
+  const account = await row<CenterUserRow & { fullName: string }>("SELECT email, full_name AS fullName, role, employee_id AS employeeId, status FROM center_users WHERE email = ? LIMIT 1", [user.email]);
   if (!account || account.status !== "active") return { access: null, error: "Tài khoản Google chưa được cấp quyền hoặc đã bị khóa." };
   if (account.role === "teacher" && !account.employeeId) return { access: null, error: "Tài khoản giáo viên chưa được liên kết với hồ sơ nhân sự." };
   const configured = await row<{ permissionsJson: string | PermissionKey[] }>("SELECT permissions_json AS permissionsJson FROM center_role_permissions WHERE role=? LIMIT 1", [account.role]);
   const saved = typeof configured?.permissionsJson === "string" ? JSON.parse(configured.permissionsJson) : configured?.permissionsJson;
   const fallback = defaultRolePermissions[account.role as keyof typeof defaultRolePermissions] ?? [];
   const permissions = account.role === "admin" ? defaultRolePermissions.admin : normalizePermissions(saved, fallback);
-  return { access: { user, role: account.role, employeeId: account.employeeId ? Number(account.employeeId) : null, permissions }, error: null };
+  const displayName = account.fullName?.trim() || user.displayName;
+  return { access: { user: { ...user, displayName }, role: account.role, employeeId: account.employeeId ? Number(account.employeeId) : null, permissions }, error: null };
 }
 
 export async function accessFor(request: Request, roles?: CenterRole[]): Promise<CenterAccess | Response> {
