@@ -441,7 +441,6 @@ async function tuitionApi(access: CenterAccess, method: string, body: Body) {
     if (!Number.isSafeInteger(id) || id < 1) return fail("Mã khoản học phí không hợp lệ.");
     const current = await row<{status:string;finalAmount:number}>("SELECT status,final_amount AS finalAmount FROM tuition_records WHERE id=? LIMIT 1", [id]);
     if (!current) return fail("Không tìm thấy phiếu học phí.", 404);
-    if(body.status==="unpaid"&&current.status==="paid"&&Number((await row<{count:number}>("SELECT COUNT(*) AS count FROM tuition_payments WHERE tuition_record_id=?",[id]))?.count)>0)return fail("Hóa đơn có lịch sử thu tiền; không thể hoàn tác trạng thái trực tiếp.",409);
     if(body.action==="payment"){
       const amount=num(body.amount),paymentMethod=["cash","bank_transfer","card","other"].includes(String(body.paymentMethod))?String(body.paymentMethod):"cash";
       return transaction(async connection=>{
@@ -500,6 +499,7 @@ async function tuitionApi(access: CenterAccess, method: string, body: Body) {
       if (admission?.status === "assigned" && access.role !== "admin") return fail("Chỉ Admin mới được hoàn tác khoản thu sau khi đã xếp lớp.", 409);
       if (admission?.status === "assigned") {
         await transaction(async (connection) => {
+          await connection.execute("DELETE FROM tuition_payments WHERE tuition_record_id=?", [id]);
           await connection.execute("UPDATE tuition_records SET status='unpaid',paid_at=NULL,paid_by=NULL,paid_by_name=NULL WHERE id=?", [id]);
           await connection.execute("UPDATE student_admissions SET status='waiting_payment',class_id=NULL,assigned_at=NULL WHERE tuition_record_id=?", [id]);
           await connection.execute("UPDATE student_enrollments SET status='completed' WHERE student_id=? AND class_id=? AND status='active'", [admission.studentId,admission.classId]);
@@ -510,6 +510,7 @@ async function tuitionApi(access: CenterAccess, method: string, body: Body) {
     await transaction(async (connection) => {
       const allowedPaymentMethods = ["cash", "bank_transfer", "card", "other"];
       const paymentMethod = allowedPaymentMethods.includes(String(body.paymentMethod)) ? String(body.paymentMethod) : "cash";
+      if (status === "unpaid") await connection.execute("DELETE FROM tuition_payments WHERE tuition_record_id=?", [id]);
       await connection.execute("UPDATE tuition_records SET status=?,payment_method=IF(?='paid',?,'cash'),paid_at=IF(?='paid',CURRENT_TIMESTAMP,NULL),paid_by=IF(?='paid',?,NULL),paid_by_name=IF(?='paid',?,NULL) WHERE id=?", [status,status,paymentMethod,status,status,access.user.email,status,access.user.displayName,id]);
       await connection.execute("UPDATE student_admissions SET status=?,class_id=IF(?='unpaid',NULL,class_id) WHERE tuition_record_id=? AND status IN ('waiting_payment','waiting_class')", [status === "paid" ? "waiting_class" : "waiting_payment",status,id]);
     });

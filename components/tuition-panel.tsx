@@ -132,7 +132,6 @@ export default function TuitionPanel({userName,canUndoPaid=false,canManage=true,
 
   async function togglePaid(row: TuitionRecord, method = row.paymentMethod || "cash") {
     if(row.status==="unpaid"){setPaymentMethods(current=>({...current,[row.id]:method}));setPaymentRecord(row);return;}
-    if(row.payments?.length){setError("Hóa đơn đã có lịch sử thu tiền; không thể hoàn tác trực tiếp.");return;}
     if (row.status === "paid" && !canUndoPaid) return;
     setError("");
     try {
