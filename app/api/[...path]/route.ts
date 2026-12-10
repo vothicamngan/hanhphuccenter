@@ -352,7 +352,7 @@ function requiredPermission(resource:string,method:string,body:Body):PermissionK
   if(resource==="admissions")return method==="GET"?"reception.view":"reception.manage";
   if(resource==="class-program")return method==="GET"?"program.view":"program.manage";
   if(resource==="class-roll")return method==="GET"?"program.view":"program.manage";
-  if(resource==="books")return method==="GET"?"books.view":method==="POST"&&body.action==="sell"?"books.sell":"books.manage";
+  if(resource==="books")return method==="GET"?"books.view":(method==="POST"&&body.action==="sell")||(method==="PATCH"&&body.action==="update_sale")?"books.sell":"books.manage";
   if(resource==="supplies")return method==="GET"?"supplies.view":body.action==="receive"?"supplies.receive":body.action==="issue"?"supplies.issue":"supplies.manage";
   if(resource==="reports/revenue")return "revenue.view";
   if(resource==="work-assignments")return method==="GET"?"work_schedule.view":"work_schedule.manage";
@@ -401,17 +401,20 @@ async function tuitionApi(access: CenterAccess, method: string, body: Body) {
     const courseAmount=num(course.tuition);
     if(collectionType==="percent"&&(!Number.isSafeInteger(collectionValue)||collectionValue<1||collectionValue>100))return fail("Hãy nhập tỷ lệ thu từ 1 đến 100%.");
     if(collectionType==="custom"&&(!Number.isSafeInteger(collectionValue)||collectionValue<1))return fail("Số tiền thu phải lớn hơn 0.");
-    const baseAmount=collectionType==="month"?Math.round(courseAmount/Math.max(1,Number(course.durationMonths)||1)):collectionType==="percent"?Math.round(courseAmount*collectionValue/100):collectionType==="custom"?collectionValue:courseAmount;
-    const normalized=collectionType==="course"?(discountType==="fixed"?Math.min(discountValue,courseAmount):discountValue):0;
-    const discountAmount=collectionType==="course"?(discountType==="percent"?Math.round(courseAmount*normalized/100):normalized):0;
-    const finalAmount=collectionType==="course"?Math.max(0,courseAmount-discountAmount):baseAmount;
+    const totalDiscount=discountType==="percent"?Math.round(courseAmount*discountValue/100):Math.min(discountValue,courseAmount);
+    const netAmount=Math.max(0,courseAmount-totalDiscount);
+    const grossCollection=collectionType==="month"?Math.round(courseAmount/Math.max(1,Number(course.durationMonths)||1)):collectionType==="percent"?Math.round(courseAmount*collectionValue/100):collectionType==="custom"?collectionValue:courseAmount;
+    const finalAmount=Math.min(grossCollection,netAmount);
+    const baseAmount=courseAmount;
+    const discountAmount=totalDiscount;
+    const normalized=discountType==="percent"?discountValue:totalDiscount;
     const result = await transaction(async (connection) => {
       const [inserted] = await connection.execute("INSERT INTO tuition_records (student_id,course_id,class_id,payment_method,base_amount,collection_type,collection_value,discount_type,discount_value,discount_amount,final_amount,status,note) VALUES (?,?,?,?,?,?,?,?,?,?,?,'unpaid',?)", [studentId,courseId,classId,paymentMethod,baseAmount,collectionType,collectionValue,discountType,normalized,discountAmount,finalAmount,text(body.note)]);
       const insertId = (inserted as { insertId: number }).insertId;
-      const courseBalance=Math.max(0,courseAmount-discountAmount-finalAmount);
+      const courseBalance=Math.max(0,netAmount-finalAmount);
       let balanceId:number|null=null;
       if(courseBalance>0){
-        const [balanceInsert]=await connection.execute("INSERT INTO tuition_records (student_id,course_id,class_id,payment_method,base_amount,collection_type,collection_value,discount_type,discount_value,discount_amount,final_amount,status,note) VALUES (?,?,?,?,?,'custom',?,'fixed',0,0,?,'unpaid',?)",[studentId,courseId,classId,paymentMethod,courseAmount,courseBalance,courseBalance,`Số dư học phí từ phiếu PT-${String(insertId).padStart(6,"0")}`]);
+        const [balanceInsert]=await connection.execute("INSERT INTO tuition_records (student_id,course_id,class_id,payment_method,base_amount,collection_type,collection_value,discount_type,discount_value,discount_amount,final_amount,status,note) VALUES (?,?,?,?,?,'custom',?,'fixed',0,0,?,'unpaid',?)",[studentId,courseId,classId,paymentMethod,courseBalance,courseBalance,courseBalance,`Còn lại sau giảm giá, từ phiếu PT-${String(insertId).padStart(6,"0")}`]);
         balanceId=Number((balanceInsert as {insertId:number}).insertId);
       }
       if (admissionId !== null) await connection.execute("UPDATE student_admissions SET tuition_record_id=?,class_id=? WHERE id=?", [balanceId??insertId,classId,admissionId]);
@@ -704,7 +707,7 @@ async function booksApi(access: CenterAccess, method: string, body: Body, url: U
   if(!hasBookReceiptCode) await execute("ALTER TABLE book_receipts ADD COLUMN receipt_code VARCHAR(64) NOT NULL DEFAULT ''");
   const hasPublisher=await row("SHOW COLUMNS FROM center_books LIKE 'publisher'");
   if(!hasPublisher) await execute("ALTER TABLE center_books ADD COLUMN publisher VARCHAR(255) NOT NULL DEFAULT ''");
-  if (!hasPermission(access,method==="POST"&&(body.action==="sell"||body.action==="receive")?(body.action==="sell"?"books.sell":"books.manage"):"books.manage")) return fail("Bạn không có quyền quản lý sách.",403);
+  if (!hasPermission(access,(method==="POST"&&body.action==="sell")||(method==="PATCH"&&body.action==="update_sale")?"books.sell":"books.manage")) return fail("Bạn không có quyền quản lý sách.",403);
   if (method === "POST" && body.action === "receive") {
     const receivedOn=text(body.receivedOn), supplier=text(body.supplier).slice(0,255);
     const rawLines=Array.isArray(body.lines)?body.lines:[{bookId:body.bookId,quantity:body.quantity,unitCost:body.unitCost}];
@@ -720,6 +723,15 @@ async function booksApi(access: CenterAccess, method: string, body: Body, url: U
       }
     });
     return json({ok:true},201);
+  }
+  if (method === "PATCH" && body.action === "update_sale") {
+    if (!hasPermission(access,"books.sell")) return fail("Bạn không có quyền sửa phiếu bán sách.",403);
+    const id=num(body.id), unitPrice=num(body.unitPrice), buyerName=text(body.buyerName).slice(0,255);
+    if (!Number.isSafeInteger(id)||id<1||!Number.isSafeInteger(unitPrice)||unitPrice<0) return fail("Đơn giá bán không hợp lệ.");
+    const sale=await row("SELECT id FROM book_sales WHERE id=?",[id]);
+    if (!sale) return fail("Không tìm thấy phiếu bán.",404);
+    await execute("UPDATE book_sales SET buyer_name=?, unit_price=? WHERE id=?",[buyerName||null,unitPrice,id]);
+    return json({ok:true});
   }
   if (method === "POST" && body.action === "sell") {
     const bookId=num(body.bookId), quantity=num(body.quantity), unitPrice=num(body.unitPrice), buyerName=text(body.buyerName).slice(0,255);
