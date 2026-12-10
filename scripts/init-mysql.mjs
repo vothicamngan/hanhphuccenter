@@ -13,6 +13,7 @@ export async function updateSchema() {
   const connection = await createConnection(connectionUrl);
   try {
     for (const statement of statements) await connection.query(statement);
+    await connection.query("CREATE TABLE IF NOT EXISTS tuition_payments (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, tuition_record_id BIGINT UNSIGNED NOT NULL, amount BIGINT NOT NULL, payment_method VARCHAR(32) NOT NULL DEFAULT 'cash', paid_by VARCHAR(320) NOT NULL, paid_by_name VARCHAR(255) NOT NULL DEFAULT '', note VARCHAR(1000) NOT NULL DEFAULT '', paid_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY tuition_record_id (tuition_record_id), KEY paid_at (paid_at))");
     const migrations = [
       ["courses", "billing_unit", "VARCHAR(16) NOT NULL DEFAULT 'month'"],
       ["courses", "lesson_count", "INT NOT NULL DEFAULT 0"],
@@ -20,6 +21,8 @@ export async function updateSchema() {
       ["class_program_sessions", "class_review", "VARCHAR(2000) NOT NULL DEFAULT ''"],
       ["tuition_records", "class_id", "BIGINT UNSIGNED NULL"],
       ["tuition_records", "payment_period", "VARCHAR(16) NOT NULL DEFAULT 'month'"],
+      ["tuition_records", "collection_type", "VARCHAR(16) NOT NULL DEFAULT 'course'"],
+      ["tuition_records", "collection_value", "BIGINT NOT NULL DEFAULT 0"],
       ["tuition_records", "paid_by", "VARCHAR(320) NULL"],
       ["tuition_records", "paid_by_name", "VARCHAR(255) NULL"],
       ["student_admissions", "referrer_employee_id", "BIGINT UNSIGNED NULL"],

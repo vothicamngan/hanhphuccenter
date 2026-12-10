@@ -361,16 +361,29 @@ function requiredPermission(resource:string,method:string,body:Body):PermissionK
 
 async function tuitionApi(access: CenterAccess, method: string, body: Body) {
   if (!hasPermission(access,method==="GET"?"tuition.view":"tuition.manage")) return fail("Bạn không có quyền quản lý học phí.", 403);
+  await execute("CREATE TABLE IF NOT EXISTS tuition_payments (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, tuition_record_id BIGINT UNSIGNED NOT NULL, amount BIGINT NOT NULL, payment_method VARCHAR(32) NOT NULL DEFAULT 'cash', paid_by VARCHAR(320) NOT NULL, paid_by_name VARCHAR(255) NOT NULL DEFAULT '', note VARCHAR(1000) NOT NULL DEFAULT '', paid_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY tuition_record_id (tuition_record_id), KEY paid_at (paid_at))");
   const paymentMethodColumn = await rows("SHOW COLUMNS FROM tuition_records LIKE 'payment_method'");
   if (!paymentMethodColumn.length) await execute("ALTER TABLE tuition_records ADD COLUMN payment_method VARCHAR(32) NOT NULL DEFAULT 'cash'");
-  if (method === "GET") return json({ records: await rows("SELECT tr.id,tr.student_id AS studentId,s.code AS studentCode,s.full_name AS studentName,s.phone AS studentPhone,tr.course_id AS courseId,c.name AS courseName,tr.class_id AS classId,cl.name AS className,tr.paid_by_name AS paidByName,tr.payment_method AS paymentMethod,tr.base_amount AS baseAmount,tr.discount_type AS discountType,tr.discount_value AS discountValue,tr.discount_amount AS discountAmount,tr.final_amount AS finalAmount,tr.status,tr.note,tr.paid_at AS paidAt,tr.created_at AS createdAt FROM tuition_records tr JOIN students s ON s.id=tr.student_id JOIN courses c ON c.id=tr.course_id LEFT JOIN center_classes cl ON cl.id=tr.class_id ORDER BY tr.id DESC") });
+  const collectionTypeColumn=await rows("SHOW COLUMNS FROM tuition_records LIKE 'collection_type'");
+  if(!collectionTypeColumn.length)await execute("ALTER TABLE tuition_records ADD COLUMN collection_type VARCHAR(16) NOT NULL DEFAULT 'course'");
+  const collectionValueColumn=await rows("SHOW COLUMNS FROM tuition_records LIKE 'collection_value'");
+  if(!collectionValueColumn.length)await execute("ALTER TABLE tuition_records ADD COLUMN collection_value BIGINT NOT NULL DEFAULT 0");
+  if (method === "GET") {
+    const records=await rows("SELECT tr.id,tr.student_id AS studentId,s.code AS studentCode,s.full_name AS studentName,s.phone AS studentPhone,tr.course_id AS courseId,c.name AS courseName,tr.class_id AS classId,cl.name AS className,tr.paid_by_name AS paidByName,tr.payment_method AS paymentMethod,tr.base_amount AS baseAmount,tr.collection_type AS collectionType,tr.collection_value AS collectionValue,tr.discount_type AS discountType,tr.discount_value AS discountValue,tr.discount_amount AS discountAmount,tr.final_amount AS finalAmount,tr.status,tr.note,tr.paid_at AS paidAt,tr.created_at AS createdAt FROM tuition_records tr JOIN students s ON s.id=tr.student_id JOIN courses c ON c.id=tr.course_id LEFT JOIN center_classes cl ON cl.id=tr.class_id ORDER BY tr.id DESC");
+    const payments=await rows("SELECT id,tuition_record_id AS tuitionRecordId,amount,payment_method AS paymentMethod,paid_by AS paidBy,paid_by_name AS paidByName,note,paid_at AS paidAt FROM tuition_payments ORDER BY id DESC");
+    const paymentMap=new Map<number,typeof payments>();
+    for(const payment of payments){const key=Number(payment.tuitionRecordId);paymentMap.set(key,[...(paymentMap.get(key)??[]),payment]);}
+    return json({records:records.map(record=>{const history=paymentMap.get(Number(record.id))??[];const recorded=history.reduce((sum,payment)=>sum+Number(payment.amount),0);const paidAmount=history.length?recorded:record.status==="paid"?Number(record.finalAmount):0;return {...record,paidAmount,payments:history.reverse()};})});
+  }
   if (method === "POST") {
     const studentId = num(body.studentId), courseId = num(body.courseId), classId = num(body.classId)||null, admissionId = body.admissionId === undefined ? null : num(body.admissionId);
     const paymentMethod = ["cash", "bank_transfer", "card", "other"].includes(String(body.paymentMethod)) ? String(body.paymentMethod) : "cash";
+    const collectionType=["month","percent","custom"].includes(String(body.collectionType))?String(body.collectionType):"course";
+    const collectionValue=num(body.collectionValue??0);
     const discountType = body.discountType === "percent" ? "percent" : "fixed", discountValue = num(body.discountValue ?? 0);
     if (!Number.isSafeInteger(studentId) || studentId < 1 || !Number.isSafeInteger(courseId) || courseId < 1 || !Number.isSafeInteger(discountValue) || discountValue < 0 || (discountType === "percent" && discountValue > 100)) return fail("Vui lòng chọn học viên, khóa học và nhập mức giảm hợp lệ.");
     const student = await row("SELECT id FROM students WHERE id=? AND status='active' LIMIT 1", [studentId]);
-    const course = await row("SELECT id,tuition FROM courses WHERE id=? AND status='active' LIMIT 1", [courseId]);
+    const course = await row<{id:number;tuition:number;durationMonths:number}>("SELECT id,tuition,duration_months AS durationMonths FROM courses WHERE id=? AND status='active' LIMIT 1", [courseId]);
     if(classId && !await row("SELECT cl.id FROM center_classes cl JOIN courses co ON LOWER(TRIM(co.name))=LOWER(TRIM(cl.course_name)) WHERE cl.id=? AND co.id=? AND cl.status='active'",[classId,courseId]))return fail("Lớp được chọn không thuộc khóa học này.",409);
     if (!student) return fail("Học viên không tồn tại hoặc đã tạm ngưng.");
     if (!course) return fail("Khóa học không tồn tại hoặc đã tạm ngưng.");
@@ -379,13 +392,29 @@ async function tuitionApi(access: CenterAccess, method: string, body: Body) {
       const admission = await row("SELECT student_id AS studentId,course_id AS courseId,status,tuition_record_id AS tuitionRecordId FROM student_admissions WHERE id=? LIMIT 1", [admissionId]);
       if (!admission || admission.status !== "waiting_payment" || admission.tuitionRecordId || Number(admission.studentId) !== studentId || Number(admission.courseId) !== courseId) return fail("Hồ sơ chưa đến bước thu học phí hoặc đã có phiếu học phí.", 409);
     }
-    const baseAmount = num(course.tuition), normalized = discountType === "fixed" ? Math.min(discountValue,baseAmount) : discountValue;
-    const discountAmount = discountType === "percent" ? Math.round(baseAmount * normalized / 100) : normalized;
-    const finalAmount = Math.max(0,baseAmount - discountAmount);
+    const openInvoice=await row<{id:number;finalAmount:number}>("SELECT id,final_amount AS finalAmount FROM tuition_records WHERE student_id=? AND course_id=? AND status='unpaid' ORDER BY id DESC LIMIT 1",[studentId,courseId]);
+    if(openInvoice){
+      if(admissionId===null)return fail(`Đã có hóa đơn học phí đang mở PT-${String(openInvoice.id).padStart(6,"0")}. Hãy tiếp tục thu trên hóa đơn đó.`,409);
+      await execute("UPDATE student_admissions SET tuition_record_id=?,class_id=? WHERE id=? AND status='waiting_payment' AND tuition_record_id IS NULL",[openInvoice.id,classId,admissionId]);
+      return json({id:Number(openInvoice.id),finalAmount:Number(openInvoice.finalAmount),reused:true},200);
+    }
+    const courseAmount=num(course.tuition);
+    if(collectionType==="percent"&&(!Number.isSafeInteger(collectionValue)||collectionValue<1||collectionValue>100))return fail("Hãy nhập tỷ lệ thu từ 1 đến 100%.");
+    if(collectionType==="custom"&&(!Number.isSafeInteger(collectionValue)||collectionValue<1))return fail("Số tiền thu phải lớn hơn 0.");
+    const baseAmount=collectionType==="month"?Math.round(courseAmount/Math.max(1,Number(course.durationMonths)||1)):collectionType==="percent"?Math.round(courseAmount*collectionValue/100):collectionType==="custom"?collectionValue:courseAmount;
+    const normalized=collectionType==="course"?(discountType==="fixed"?Math.min(discountValue,courseAmount):discountValue):0;
+    const discountAmount=collectionType==="course"?(discountType==="percent"?Math.round(courseAmount*normalized/100):normalized):0;
+    const finalAmount=collectionType==="course"?Math.max(0,courseAmount-discountAmount):baseAmount;
     const result = await transaction(async (connection) => {
-      const [inserted] = await connection.execute("INSERT INTO tuition_records (student_id,course_id,class_id,payment_method,base_amount,discount_type,discount_value,discount_amount,final_amount,status,note) VALUES (?,?,?,?,?,?,?, ?,?,'unpaid',?)", [studentId,courseId,classId,paymentMethod,baseAmount,discountType,normalized,discountAmount,finalAmount,text(body.note)]);
+      const [inserted] = await connection.execute("INSERT INTO tuition_records (student_id,course_id,class_id,payment_method,base_amount,collection_type,collection_value,discount_type,discount_value,discount_amount,final_amount,status,note) VALUES (?,?,?,?,?,?,?,?,?,?,?,'unpaid',?)", [studentId,courseId,classId,paymentMethod,baseAmount,collectionType,collectionValue,discountType,normalized,discountAmount,finalAmount,text(body.note)]);
       const insertId = (inserted as { insertId: number }).insertId;
-      if (admissionId !== null) await connection.execute("UPDATE student_admissions SET tuition_record_id=?,class_id=? WHERE id=?", [insertId,classId,admissionId]);
+      const courseBalance=Math.max(0,courseAmount-discountAmount-finalAmount);
+      let balanceId:number|null=null;
+      if(courseBalance>0){
+        const [balanceInsert]=await connection.execute("INSERT INTO tuition_records (student_id,course_id,class_id,payment_method,base_amount,collection_type,collection_value,discount_type,discount_value,discount_amount,final_amount,status,note) VALUES (?,?,?,?,?,'custom',?,'fixed',0,0,?,'unpaid',?)",[studentId,courseId,classId,paymentMethod,courseAmount,courseBalance,courseBalance,`Số dư học phí từ phiếu PT-${String(insertId).padStart(6,"0")}`]);
+        balanceId=Number((balanceInsert as {insertId:number}).insertId);
+      }
+      if (admissionId !== null) await connection.execute("UPDATE student_admissions SET tuition_record_id=?,class_id=? WHERE id=?", [balanceId??insertId,classId,admissionId]);
       return insertId;
     });
     return json({ id: result, baseAmount, discountAmount, finalAmount }, 201);
@@ -394,9 +423,10 @@ async function tuitionApi(access: CenterAccess, method: string, body: Body) {
     if (access.role !== "admin") return fail("Chỉ Admin được xóa phiếu học phí.", 403);
     const id = num(body.id);
     if (!Number.isSafeInteger(id) || id < 1) return fail("Mã phiếu học phí không hợp lệ.");
-    const current = await row("SELECT status FROM tuition_records WHERE id=? LIMIT 1", [id]);
+    const current = await row<{status:string;finalAmount:number}>("SELECT status,final_amount AS finalAmount FROM tuition_records WHERE id=? LIMIT 1", [id]);
     if (!current) return fail("Không tìm thấy phiếu học phí.", 404);
     if (current.status !== "unpaid") return fail("Chỉ được xóa hóa đơn chưa xác nhận thu tiền.", 409);
+    if(Number((await row<{count:number}>("SELECT COUNT(*) AS count FROM tuition_payments WHERE tuition_record_id=?",[id]))?.count)>0)return fail("Không thể xóa hóa đơn đã có lần thu tiền.",409);
     await transaction(async connection => {
       await connection.execute("UPDATE student_admissions SET tuition_record_id=NULL,status='waiting_payment',class_id=NULL WHERE tuition_record_id=? AND status IN ('waiting_payment','waiting_class')", [id]);
       await connection.execute("DELETE FROM tuition_records WHERE id=? AND status='unpaid'", [id]);
@@ -406,17 +436,52 @@ async function tuitionApi(access: CenterAccess, method: string, body: Body) {
   if (method === "PATCH") {
     const id = num(body.id), status = body.status === "paid" ? "paid" : "unpaid";
     if (!Number.isSafeInteger(id) || id < 1) return fail("Mã khoản học phí không hợp lệ.");
-    const current = await row("SELECT status FROM tuition_records WHERE id=? LIMIT 1", [id]);
+    const current = await row<{status:string;finalAmount:number}>("SELECT status,final_amount AS finalAmount FROM tuition_records WHERE id=? LIMIT 1", [id]);
     if (!current) return fail("Không tìm thấy phiếu học phí.", 404);
+    if(body.status==="unpaid"&&current.status==="paid"&&Number((await row<{count:number}>("SELECT COUNT(*) AS count FROM tuition_payments WHERE tuition_record_id=?",[id]))?.count)>0)return fail("Hóa đơn có lịch sử thu tiền; không thể hoàn tác trạng thái trực tiếp.",409);
+    if(body.action==="payment"){
+      const amount=num(body.amount),paymentMethod=["cash","bank_transfer","card","other"].includes(String(body.paymentMethod))?String(body.paymentMethod):"cash";
+      return transaction(async connection=>{
+        const [invoiceRows]=await connection.execute("SELECT status,final_amount AS finalAmount FROM tuition_records WHERE id=? FOR UPDATE",[id]);
+        const invoice=(invoiceRows as Array<{status:string;finalAmount:number}>)[0];
+        if(!invoice)return fail("Không tìm thấy hóa đơn học phí.",404);
+        if(invoice.status==="paid")return fail("Hóa đơn này đã thu đủ.",409);
+        const [totalRows]=await connection.execute("SELECT COALESCE(SUM(amount),0) AS paid FROM tuition_payments WHERE tuition_record_id=?",[id]);
+        const paidSoFar=Number((totalRows as Array<{paid:number}>)[0]?.paid)||0,remaining=Math.max(0,Number(invoice.finalAmount)-paidSoFar);
+        if(!Number.isSafeInteger(amount)||amount<1||amount>remaining)return fail(`Số tiền thu phải từ 1 đến ${remaining} đồng.`);
+        const paidTotal=paidSoFar+amount,fullyPaid=paidTotal>=Number(invoice.finalAmount);
+        if(paidSoFar===0&&amount<Number(invoice.finalAmount)){
+          const [sourceRows]=await connection.execute("SELECT student_id AS studentId,course_id AS courseId,class_id AS classId,payment_method AS paymentMethod,base_amount AS baseAmount,discount_type AS discountType,discount_value AS discountValue,discount_amount AS discountAmount,note FROM tuition_records WHERE id=? FOR UPDATE",[id]);
+          const source=(sourceRows as Array<{studentId:number;courseId:number;classId:number|null;paymentMethod:string;baseAmount:number;discountType:string;discountValue:number;discountAmount:number;note:string}>)[0];
+          const balance=Number(invoice.finalAmount)-amount;
+          const [balanceInsert]=await connection.execute("INSERT INTO tuition_records (student_id,course_id,class_id,payment_method,base_amount,collection_type,collection_value,discount_type,discount_value,discount_amount,final_amount,status,note) VALUES (?,?,?,?,?,'custom',?,'fixed',0,0,?,'unpaid',?)",[source.studentId,source.courseId,source.classId,source.paymentMethod,source.baseAmount,balance,balance,`Còn lại từ phiếu PT-${String(id).padStart(6,"0")}`]);
+          const balanceId=Number((balanceInsert as {insertId:number}).insertId);
+          await connection.execute("UPDATE student_admissions SET tuition_record_id=?,status='waiting_payment' WHERE tuition_record_id=?",[balanceId,id]);
+        }
+        await connection.execute("INSERT INTO tuition_payments (tuition_record_id,amount,payment_method,paid_by,paid_by_name) VALUES (?,?,?,?,?)",[id,amount,paymentMethod,access.user.email,access.user.displayName]);
+        await connection.execute("UPDATE tuition_records SET status=?,payment_method=?,paid_at=IF(?=1,CURRENT_TIMESTAMP,paid_at),paid_by=IF(?=1,?,paid_by),paid_by_name=IF(?=1,?,paid_by_name) WHERE id=?",[fullyPaid?"paid":"unpaid",paymentMethod,fullyPaid?1:0,fullyPaid?1:0,access.user.email,fullyPaid?1:0,access.user.displayName,id]);
+        if(fullyPaid)await connection.execute("UPDATE student_admissions SET status='waiting_class' WHERE tuition_record_id=? AND status='waiting_payment'",[id]);
+        return json({ok:true,paidAmount:paidTotal,remaining:Math.max(0,Number(invoice.finalAmount)-paidTotal),fullyPaid});
+      });
+    }
     if (body.action === "edit") {
       if (current.status !== "unpaid") return fail("Chỉ có thể sửa phiếu chưa xác nhận thu.", 409);
       const classId = num(body.classId) || null;
       const paymentMethod = ["cash", "bank_transfer", "card", "other"].includes(String(body.paymentMethod)) ? String(body.paymentMethod) : "cash";
       const discountType = body.discountType === "percent" ? "percent" : "fixed";
       const discountValue = num(body.discountValue ?? 0);
-      const record = await row("SELECT tr.course_id AS courseId,c.tuition FROM tuition_records tr JOIN courses c ON c.id=tr.course_id WHERE tr.id=? LIMIT 1", [id]);
+      const record = await row<{courseId:number;tuition:number;durationMonths:number;collectionType:string;collectionValue:number}>("SELECT tr.course_id AS courseId,c.tuition,c.duration_months AS durationMonths,tr.collection_type AS collectionType,tr.collection_value AS collectionValue FROM tuition_records tr JOIN courses c ON c.id=tr.course_id WHERE tr.id=? LIMIT 1", [id]);
       if (!record || !Number.isSafeInteger(discountValue) || discountValue < 0 || (discountType === "percent" && discountValue > 100)) return fail("Mức giảm giá không hợp lệ.");
       if (classId && !await row("SELECT cl.id FROM center_classes cl JOIN courses co ON LOWER(TRIM(co.name))=LOWER(TRIM(cl.course_name)) WHERE cl.id=? AND co.id=? AND cl.status='active'", [classId,record.courseId])) return fail("Lớp được chọn không thuộc khóa học này.", 409);
+      const collectionType=["course","month","percent","custom"].includes(String(body.collectionType))?String(body.collectionType):record.collectionType;
+      const collectionValue=num(body.collectionValue ?? body.discountValue);
+      if(collectionType !== "course"){
+        const amount=collectionType === "month" ? Math.round(num(record.tuition)/Math.max(1,num(record.durationMonths))) : collectionType === "percent" ? Math.round(num(record.tuition)*collectionValue/100) : collectionValue;
+        if(!Number.isSafeInteger(amount)||amount<1)return fail("Số tiền thu không hợp lệ.");
+        await execute("UPDATE tuition_records SET class_id=?,payment_method=?,base_amount=?,collection_type=?,collection_value=?,discount_type='fixed',discount_value=0,discount_amount=0,final_amount=?,note=? WHERE id=? AND status='unpaid'",[classId,paymentMethod,amount,collectionType,collectionValue,amount,text(body.note),id]);
+        await execute("UPDATE student_admissions SET class_id=? WHERE tuition_record_id=? AND status IN ('waiting_payment','waiting_class')", [classId,id]);
+        return json({ok:true});
+      }
       const baseAmount = num(record.tuition);
       const normalized = discountType === "fixed" ? Math.min(discountValue,baseAmount) : discountValue;
       const discountAmount = discountType === "percent" ? Math.round(baseAmount * normalized / 100) : normalized;
@@ -749,8 +814,9 @@ async function revenueReport(access: CenterAccess, url: URL) {
   const month=url.searchParams.get("month")||dateInVietnam().slice(0,7);
   if(!/^\\d{4}-\\d{2}$/.test(month))return fail("Tháng báo cáo không hợp lệ.");
   const paymentMethodColumn=await rows("SHOW COLUMNS FROM tuition_records LIKE 'payment_method'");
+  await execute("CREATE TABLE IF NOT EXISTS tuition_payments (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, tuition_record_id BIGINT UNSIGNED NOT NULL, amount BIGINT NOT NULL, payment_method VARCHAR(32) NOT NULL DEFAULT 'cash', paid_by VARCHAR(320) NOT NULL, paid_by_name VARCHAR(255) NOT NULL DEFAULT '', note VARCHAR(1000) NOT NULL DEFAULT '', paid_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY tuition_record_id (tuition_record_id), KEY paid_at (paid_at))");
   if(!paymentMethodColumn.length)await execute("ALTER TABLE tuition_records ADD COLUMN payment_method VARCHAR(32) NOT NULL DEFAULT 'cash'");
-  const tuition=await rows("SELECT COALESCE(tr.class_id,a.class_id) AS classId,c.name AS className,tr.paid_by_name AS employeeName,tr.payment_method AS paymentMethod,DATE_FORMAT(tr.paid_at,'%Y-%m-%d') AS paidDate,DATE_FORMAT(tr.paid_at,'%Y-%m') AS paidMonth,COUNT(*) AS receipts,SUM(tr.final_amount) AS revenue FROM tuition_records tr LEFT JOIN student_admissions a ON a.tuition_record_id=tr.id LEFT JOIN center_classes c ON c.id=COALESCE(tr.class_id,a.class_id) WHERE tr.status='paid' AND DATE_FORMAT(tr.paid_at,'%Y-%m')=? GROUP BY COALESCE(tr.class_id,a.class_id),c.name,tr.paid_by_name,tr.payment_method,DATE(tr.paid_at) ORDER BY paidDate DESC,tr.payment_method,c.name,tr.paid_by_name",[month]);
+  const tuition=await rows("SELECT COALESCE(tr.class_id,a.class_id) AS classId,c.name AS className,p.employeeName,p.paymentMethod,DATE_FORMAT(p.paidAt,'%Y-%m-%d') AS paidDate,DATE_FORMAT(p.paidAt,'%Y-%m') AS paidMonth,COUNT(*) AS receipts,SUM(p.amount) AS revenue FROM (SELECT tp.tuition_record_id,tp.amount,tp.payment_method AS paymentMethod,tp.paid_by_name AS employeeName,tp.paid_at AS paidAt FROM tuition_payments tp WHERE DATE_FORMAT(tp.paid_at,'%Y-%m')=? UNION ALL SELECT tr.id,tr.final_amount,tr.payment_method,tr.paid_by_name,tr.paid_at FROM tuition_records tr WHERE tr.status='paid' AND DATE_FORMAT(tr.paid_at,'%Y-%m')=? AND NOT EXISTS (SELECT 1 FROM tuition_payments tp WHERE tp.tuition_record_id=tr.id)) p JOIN tuition_records tr ON tr.id=p.tuition_record_id LEFT JOIN student_admissions a ON a.tuition_record_id=tr.id LEFT JOIN center_classes c ON c.id=COALESCE(tr.class_id,a.class_id) GROUP BY COALESCE(tr.class_id,a.class_id),c.name,p.employeeName,p.paymentMethod,DATE(p.paidAt) ORDER BY paidDate DESC,p.paymentMethod,c.name,p.employeeName",[month,month]);
   const books=await row("SELECT COALESCE(SUM(s.quantity*s.unit_price),0) AS revenue,COALESCE(SUM(s.quantity*(s.unit_price-b.cost_price)),0) AS grossProfit FROM book_sales s JOIN center_books b ON b.id=s.book_id WHERE DATE_FORMAT(s.sold_at,'%Y-%m')=?",[month]);
   return json({month,tuition,bookRevenue:books?.revenue??0,bookGrossProfit:books?.grossProfit??0});
 }
