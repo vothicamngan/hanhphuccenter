@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execute, row, rows, transaction } from "@/db";
 import { accessFor, dateInVietnam, isAccessResponse, nextCode, text, validDate, type CenterAccess, type CenterRole } from "@/lib/center-api";
 import { defaultRolePermissions, normalizePermissions, permissionGroups, roleNames, type PermissionKey } from "@/lib/permissions";
@@ -613,6 +614,10 @@ async function booksApi(access: CenterAccess, method: string, body: Body, url: U
     await execute("CREATE TABLE IF NOT EXISTS book_receipts (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, book_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, unit_cost BIGINT NOT NULL DEFAULT 0, received_on DATE NOT NULL, note VARCHAR(500) NOT NULL DEFAULT '', received_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY book_date (book_id, received_on))");
     const costColumn=await row("SHOW COLUMNS FROM book_receipts LIKE 'unit_cost'");
     if(!costColumn) await execute("ALTER TABLE book_receipts ADD COLUMN unit_cost BIGINT NOT NULL DEFAULT 0");
+    const bookSupplierColumn=await row("SHOW COLUMNS FROM book_receipts LIKE 'supplier'");
+    if(!bookSupplierColumn) await execute("ALTER TABLE book_receipts ADD COLUMN supplier VARCHAR(255) NOT NULL DEFAULT ''");
+    const bookReceiptCodeColumn=await row("SHOW COLUMNS FROM book_receipts LIKE 'receipt_code'");
+    if(!bookReceiptCodeColumn) await execute("ALTER TABLE book_receipts ADD COLUMN receipt_code VARCHAR(64) NOT NULL DEFAULT ''");
     const publisherColumn=await row("SHOW COLUMNS FROM center_books LIKE 'publisher'");
     if(!publisherColumn) await execute("ALTER TABLE center_books ADD COLUMN publisher VARCHAR(255) NOT NULL DEFAULT ''");
     const month=url.searchParams.get("month")||"";
@@ -623,22 +628,31 @@ async function booksApi(access: CenterAccess, method: string, body: Body, url: U
       const end=new Date(Date.UTC(year,mon,1)).toISOString().slice(0,10);
       monthly=await rows("SELECT b.id,b.title,b.code,(COALESCE(rb.qty,0)-COALESCE(sb.qty,0)) AS opening,COALESCE(ri.qty,0) AS inbound,COALESCE(so.qty,0) AS outbound FROM center_books b LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_receipts WHERE received_on < ? GROUP BY book_id) rb ON rb.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_sales WHERE sold_at < ? GROUP BY book_id) sb ON sb.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_receipts WHERE received_on >= ? AND received_on < ? GROUP BY book_id) ri ON ri.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_sales WHERE sold_at >= ? AND sold_at < ? GROUP BY book_id) so ON so.book_id=b.id HAVING opening<>0 OR inbound<>0 OR outbound<>0 ORDER BY b.title",[start,start,start,end,start,end]);
     }
-    return json({books:await rows("SELECT id,title,code,publisher,stock,cost_price AS costPrice,sale_price AS salePrice,status FROM center_books ORDER BY title"),sales:await rows("SELECT s.id,s.book_id AS bookId,b.title,s.student_id AS studentId,COALESCE(NULLIF(s.buyer_name,''),st.full_name) AS buyerName,s.quantity,s.unit_price AS unitPrice,s.sold_by AS soldBy,s.sold_at AS soldAt FROM book_sales s JOIN center_books b ON b.id=s.book_id LEFT JOIN students st ON st.id=s.student_id ORDER BY s.id DESC LIMIT 250"),receipts:await rows("SELECT r.id,r.book_id AS bookId,b.title,r.quantity,r.unit_cost AS unitCost,r.received_on AS receivedOn,r.received_by AS receivedBy FROM book_receipts r JOIN center_books b ON b.id=r.book_id ORDER BY r.received_on DESC, r.id DESC LIMIT 100"),monthly});
+    return json({books:await rows("SELECT id,title,code,publisher,stock,cost_price AS costPrice,sale_price AS salePrice,status FROM center_books ORDER BY title"),sales:await rows("SELECT s.id,s.book_id AS bookId,b.title,s.student_id AS studentId,COALESCE(NULLIF(s.buyer_name,''),st.full_name) AS buyerName,s.quantity,s.unit_price AS unitPrice,s.sold_by AS soldBy,s.sold_at AS soldAt FROM book_sales s JOIN center_books b ON b.id=s.book_id LEFT JOIN students st ON st.id=s.student_id ORDER BY s.id DESC LIMIT 250"),receipts:await rows("SELECT r.id,r.receipt_code AS receiptCode,r.book_id AS bookId,b.title,r.quantity,r.unit_cost AS unitCost,r.received_on AS receivedOn,r.supplier,r.received_by AS receivedBy FROM book_receipts r JOIN center_books b ON b.id=r.book_id ORDER BY r.received_on DESC, r.id DESC LIMIT 100"),monthly});
   }
   await execute("CREATE TABLE IF NOT EXISTS book_receipts (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, book_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, unit_cost BIGINT NOT NULL DEFAULT 0, received_on DATE NOT NULL, note VARCHAR(500) NOT NULL DEFAULT '', received_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY book_date (book_id, received_on))");
   const hasCost=await row("SHOW COLUMNS FROM book_receipts LIKE 'unit_cost'");
   if(!hasCost) await execute("ALTER TABLE book_receipts ADD COLUMN unit_cost BIGINT NOT NULL DEFAULT 0");
+  const hasBookSupplier=await row("SHOW COLUMNS FROM book_receipts LIKE 'supplier'");
+  if(!hasBookSupplier) await execute("ALTER TABLE book_receipts ADD COLUMN supplier VARCHAR(255) NOT NULL DEFAULT ''");
+  const hasBookReceiptCode=await row("SHOW COLUMNS FROM book_receipts LIKE 'receipt_code'");
+  if(!hasBookReceiptCode) await execute("ALTER TABLE book_receipts ADD COLUMN receipt_code VARCHAR(64) NOT NULL DEFAULT ''");
   const hasPublisher=await row("SHOW COLUMNS FROM center_books LIKE 'publisher'");
   if(!hasPublisher) await execute("ALTER TABLE center_books ADD COLUMN publisher VARCHAR(255) NOT NULL DEFAULT ''");
   if (!hasPermission(access,method==="POST"&&(body.action==="sell"||body.action==="receive")?(body.action==="sell"?"books.sell":"books.manage"):"books.manage")) return fail("Bạn không có quyền quản lý sách.",403);
   if (method === "POST" && body.action === "receive") {
-    const bookId=num(body.bookId), quantity=num(body.quantity), unitCost=num(body.unitCost), receivedOn=text(body.receivedOn);
-    if (!Number.isSafeInteger(bookId)||bookId<1||!Number.isSafeInteger(quantity)||quantity<1||!Number.isSafeInteger(unitCost)||unitCost<0||!/^\d{4}-\d{2}-\d{2}$/.test(receivedOn)) return fail("Hãy nhập số lượng, giá nhập và ngày nhập.");
-    const book=await row("SELECT id FROM center_books WHERE id=?",[bookId]);
-    if(!book)return fail("Không tìm thấy sách.",404);
+    const receivedOn=text(body.receivedOn), supplier=text(body.supplier).slice(0,255);
+    const rawLines=Array.isArray(body.lines)?body.lines:[{bookId:body.bookId,quantity:body.quantity,unitCost:body.unitCost}];
+    const lines=rawLines.map(item=>{const line=item as Body;return {bookId:num(line.bookId),quantity:num(line.quantity),unitCost:num(line.unitCost)}});
+    if (!lines.length||lines.length>100||lines.some(line=>!Number.isSafeInteger(line.bookId)||line.bookId<1||!Number.isSafeInteger(line.quantity)||line.quantity<1||!Number.isSafeInteger(line.unitCost)||line.unitCost<0)||!/^[\d]{4}-[\d]{2}-[\d]{2}$/.test(receivedOn)) return fail("Hãy kiểm tra sách, số lượng, giá nhập và ngày nhập của từng dòng.");
+    const uniqueBookIds=[...new Set(lines.map(line=>line.bookId))];
+    for(const bookId of uniqueBookIds)if(!await row("SELECT id FROM center_books WHERE id=?",[bookId]))return fail("Không tìm thấy sách trong phiếu nhập.",404);
+    const receiptCode=`BK-${randomUUID()}`;
     await transaction(async connection=>{
-      await connection.execute("INSERT INTO book_receipts (book_id,quantity,unit_cost,received_on,received_by) VALUES (?,?,?,?,?)",[bookId,quantity,unitCost,receivedOn,access.user.email]);
-      await connection.execute("UPDATE center_books SET stock=stock+? WHERE id=?",[quantity,bookId]);
+      for(const line of lines){
+        await connection.execute("INSERT INTO book_receipts (receipt_code,book_id,quantity,unit_cost,received_on,supplier,received_by) VALUES (?,?,?,?,?,?,?)",[receiptCode,line.bookId,line.quantity,line.unitCost,receivedOn,supplier,access.user.email]);
+        await connection.execute("UPDATE center_books SET stock=stock+? WHERE id=?",[line.quantity,line.bookId]);
+      }
     });
     return json({ok:true},201);
   }
@@ -670,6 +684,10 @@ async function booksApi(access: CenterAccess, method: string, body: Body, url: U
 async function suppliesApi(access: CenterAccess, method: string, body: Body, url: URL) {
   await execute("CREATE TABLE IF NOT EXISTS office_supplies (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, code VARCHAR(64) NOT NULL DEFAULT '', name VARCHAR(255) NOT NULL, unit VARCHAR(32) NOT NULL DEFAULT 'cái', stock INT NOT NULL DEFAULT 0, status VARCHAR(32) NOT NULL DEFAULT 'active', created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY status (status))");
   await execute("CREATE TABLE IF NOT EXISTS office_supply_receipts (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, item_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, unit_cost BIGINT NOT NULL DEFAULT 0, received_on DATE NOT NULL, received_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY item_date (item_id, received_on))");
+  const hasSupplySupplier=await row("SHOW COLUMNS FROM office_supply_receipts LIKE 'supplier'");
+  if(!hasSupplySupplier) await execute("ALTER TABLE office_supply_receipts ADD COLUMN supplier VARCHAR(255) NOT NULL DEFAULT ''");
+  const hasSupplyReceiptCode=await row("SHOW COLUMNS FROM office_supply_receipts LIKE 'receipt_code'");
+  if(!hasSupplyReceiptCode) await execute("ALTER TABLE office_supply_receipts ADD COLUMN receipt_code VARCHAR(64) NOT NULL DEFAULT ''");
   await execute("CREATE TABLE IF NOT EXISTS office_supply_issues (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, item_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, issued_on DATE NOT NULL, recipient VARCHAR(255) NOT NULL DEFAULT '', issued_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY item_date (item_id, issued_on))");
   if (method === "GET") {
     if (!hasPermission(access,"supplies.view")) return fail("Bạn không có quyền xem văn phòng phẩm.",403);
@@ -683,19 +701,25 @@ async function suppliesApi(access: CenterAccess, method: string, body: Body, url
     }
     return json({
       items: await rows("SELECT id,code,name,unit,stock,status FROM office_supplies ORDER BY name"),
-      receipts: await rows("SELECT r.id,r.item_id AS itemId,i.name,r.quantity,r.unit_cost AS unitCost,r.received_on AS receivedOn,r.received_by AS receivedBy FROM office_supply_receipts r JOIN office_supplies i ON i.id=r.item_id ORDER BY r.received_on DESC, r.id DESC LIMIT 100"),
+      receipts: await rows("SELECT r.id,r.receipt_code AS receiptCode,r.item_id AS itemId,i.name,r.quantity,r.unit_cost AS unitCost,r.received_on AS receivedOn,r.supplier,r.received_by AS receivedBy FROM office_supply_receipts r JOIN office_supplies i ON i.id=r.item_id ORDER BY r.received_on DESC, r.id DESC LIMIT 100"),
       issues: await rows("SELECT s.id,s.item_id AS itemId,i.name,s.quantity,s.issued_on AS issuedOn,s.recipient,s.issued_by AS issuedBy FROM office_supply_issues s JOIN office_supplies i ON i.id=s.item_id ORDER BY s.issued_on DESC, s.id DESC LIMIT 100"),
       monthly,
     });
   }
   if (method === "POST" && body.action === "receive") {
     if (!hasPermission(access,"supplies.receive")) return fail("Bạn không có quyền nhập văn phòng phẩm.",403);
-    const itemId=num(body.itemId), quantity=num(body.quantity), unitCost=num(body.unitCost), receivedOn=text(body.receivedOn);
-    if (!Number.isSafeInteger(itemId)||itemId<1||!Number.isSafeInteger(quantity)||quantity<1||!Number.isSafeInteger(unitCost)||unitCost<0||!/^\d{4}-\d{2}-\d{2}$/.test(receivedOn)) return fail("Hãy nhập số lượng, giá nhập và ngày nhập.");
-    if (!await row("SELECT id FROM office_supplies WHERE id=?",[itemId])) return fail("Không tìm thấy mặt hàng.",404);
+    const receivedOn=text(body.receivedOn), supplier=text(body.supplier).slice(0,255);
+    const rawLines=Array.isArray(body.lines)?body.lines:[{itemId:body.itemId,quantity:body.quantity,unitCost:body.unitCost}];
+    const lines=rawLines.map(item=>{const line=item as Body;return {itemId:num(line.itemId),quantity:num(line.quantity),unitCost:num(line.unitCost)}});
+    if(!lines.length||lines.length>100||lines.some(line=>!Number.isSafeInteger(line.itemId)||line.itemId<1||!Number.isSafeInteger(line.quantity)||line.quantity<1||!Number.isSafeInteger(line.unitCost)||line.unitCost<0)||!/^[\d]{4}-[\d]{2}-[\d]{2}$/.test(receivedOn))return fail("Hãy kiểm tra mặt hàng, số lượng, giá nhập và ngày nhập của từng dòng.");
+    const uniqueItemIds=[...new Set(lines.map(line=>line.itemId))];
+    for(const itemId of uniqueItemIds)if(!await row("SELECT id FROM office_supplies WHERE id=?",[itemId]))return fail("Không tìm thấy mặt hàng trong phiếu nhập.",404);
+    const receiptCode=`VP-${randomUUID()}`;
     await transaction(async connection=>{
-      await connection.execute("INSERT INTO office_supply_receipts (item_id,quantity,unit_cost,received_on,received_by) VALUES (?,?,?,?,?)",[itemId,quantity,unitCost,receivedOn,access.user.email]);
-      await connection.execute("UPDATE office_supplies SET stock=stock+? WHERE id=?",[quantity,itemId]);
+      for(const line of lines){
+        await connection.execute("INSERT INTO office_supply_receipts (receipt_code,item_id,quantity,unit_cost,received_on,supplier,received_by) VALUES (?,?,?,?,?,?,?)",[receiptCode,line.itemId,line.quantity,line.unitCost,receivedOn,supplier,access.user.email]);
+        await connection.execute("UPDATE office_supplies SET stock=stock+? WHERE id=?",[line.quantity,line.itemId]);
+      }
     });
     return json({ok:true},201);
   }

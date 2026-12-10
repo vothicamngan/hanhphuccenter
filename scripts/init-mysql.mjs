@@ -26,6 +26,8 @@ export async function updateSchema() {
       ["student_admissions", "commission_percent", "DECIMAL(5,2) NOT NULL DEFAULT 0"],
       ["center_books", "publisher", "VARCHAR(255) NOT NULL DEFAULT ''"],
       ["book_receipts", "unit_cost", "BIGINT NOT NULL DEFAULT 0"],
+      ["book_receipts", "receipt_code", "VARCHAR(64) NOT NULL DEFAULT ''"],
+      ["office_supply_receipts", "receipt_code", "VARCHAR(64) NOT NULL DEFAULT ''"],
       ["center_role_permissions", "name", "VARCHAR(80) NOT NULL DEFAULT ''"],
     ];
     for (const [table, column, definition] of migrations) {
