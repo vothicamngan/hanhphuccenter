@@ -352,7 +352,7 @@ function requiredPermission(resource:string,method:string,body:Body):PermissionK
   if(resource==="admissions")return method==="GET"?"reception.view":"reception.manage";
   if(resource==="class-program")return method==="GET"?"program.view":"program.manage";
   if(resource==="class-roll")return method==="GET"?"program.view":"program.manage";
-  if(resource==="books")return method==="GET"?"books.view":(method==="POST"&&body.action==="sell")||(method==="PATCH"&&body.action==="update_sale")?"books.sell":"books.manage";
+  if(resource==="books")return method==="GET"?"books.view":(method==="POST"&&body.action==="sell")||(method==="PATCH"&&body.action==="update_sale")?"books.sell":method==="DELETE"?"books.manage":"books.manage";
   if(resource==="supplies")return method==="GET"?"supplies.view":body.action==="receive"?"supplies.receive":body.action==="issue"?"supplies.issue":"supplies.manage";
   if(resource==="reports/revenue")return "revenue.view";
   if(resource==="work-assignments")return method==="GET"?"work_schedule.view":"work_schedule.manage";
@@ -575,7 +575,7 @@ async function classProgramApi(access: CenterAccess, method: string, body: Body,
     if (!classroom) return fail("Không tìm thấy lớp học.",404);
     if (access.role === "teacher" && Number(classroom.teacherId) !== access.employeeId) return fail("Bạn không được xem lớp học này.",403);
     const [sessions, students] = await Promise.all([
-      rows("SELECT s.id,s.session_number AS sessionNumber,s.title,s.content,s.class_review AS classReview,s.lesson_date AS lessonDate FROM class_program_sessions s WHERE s.class_id=? ORDER BY s.session_number", [classId]),
+      rows("SELECT s.id,s.session_number AS sessionNumber,s.title,s.content,s.class_review AS classReview,DATE_FORMAT(s.lesson_date,'%Y-%m-%d') AS lessonDate FROM class_program_sessions s WHERE s.class_id=? ORDER BY s.session_number", [classId]),
       rows("SELECT st.id,st.code,st.full_name AS fullName FROM students st JOIN student_enrollments e ON e.student_id=st.id AND e.status='active' WHERE e.class_id=? ORDER BY st.full_name", [classId]),
     ]);
     const reviews = sessions.length ? await rows(`SELECT r.id,r.session_id AS sessionId,r.student_id AS studentId,r.attendance_status AS attendanceStatus,r.score,r.comment,r.reviewed_by AS reviewedBy FROM student_session_reviews r WHERE r.session_id IN (${sessions.map(()=>"?").join(",")})`, sessions.map(s=>Number(s.id))) : [];
@@ -625,7 +625,7 @@ async function classRollApi(access: CenterAccess, method: string, body: Body, ur
   if (method === "GET") {
     const teacherOnly = access.role === "teacher";
     const sessions = await rows<{sessionId:number;sessionNumber:number;title:string;classId:number;code:string;name:string;room:string;startTime:string;endTime:string;capacity:number}>(
-      `SELECT s.id AS sessionId,s.session_number AS sessionNumber,s.title,c.id AS classId,c.code,c.name,c.room,c.start_time AS startTime,c.end_time AS endTime,c.capacity FROM class_program_sessions s JOIN center_classes c ON c.id=s.class_id WHERE s.lesson_date=? AND c.status='active'${teacherOnly ? " AND c.teacher_id=?" : ""} ORDER BY c.start_time,c.name,s.session_number`,
+      `SELECT s.id AS sessionId,s.session_number AS sessionNumber,s.title,c.id AS classId,c.code,c.name,c.room,c.start_time AS startTime,c.end_time AS endTime,c.capacity FROM class_program_sessions s JOIN center_classes c ON c.id=s.class_id WHERE DATE_FORMAT(s.lesson_date,'%Y-%m-%d')=? AND c.status='active'${teacherOnly ? " AND c.teacher_id=?" : ""} ORDER BY c.start_time,c.name,s.session_number`,
       teacherOnly ? [date, access.employeeId] : [date],
     );
     if (!sessions.length) return json({ date, classes: [] });
@@ -664,13 +664,13 @@ async function classRollApi(access: CenterAccess, method: string, body: Body, ur
     parsed.push({ sessionId, studentId, status, comment });
   }
   for (const item of parsed) {
-    const session = await row<{classId:number;teacherId:number|null}>("SELECT s.class_id AS classId,c.teacher_id AS teacherId FROM class_program_sessions s JOIN center_classes c ON c.id=s.class_id WHERE s.id=? AND s.lesson_date=? AND c.status='active'", [item.sessionId, date]);
+    const session = await row<{classId:number;teacherId:number|null}>("SELECT s.class_id AS classId,c.teacher_id AS teacherId FROM class_program_sessions s JOIN center_classes c ON c.id=s.class_id WHERE s.id=? AND DATE_FORMAT(s.lesson_date,'%Y-%m-%d')=? AND c.status='active'", [item.sessionId, date]);
     if (!session) return fail("Buổi học không thuộc ngày đã chọn.", 404);
     if (access.role === "teacher" && Number(session.teacherId) !== access.employeeId) return fail("Bạn không được điểm danh lớp này.", 403);
     if (!await row("SELECT id FROM student_enrollments WHERE student_id=? AND class_id=? AND status='active'", [item.studentId, session.classId])) return fail("Học viên chưa được xếp vào lớp này.", 409);
   }
   await transaction(async connection => {
-    for (const item of parsed) await connection.execute("INSERT INTO student_session_reviews (session_id,student_id,attendance_status,comment,reviewed_by) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE attendance_status=VALUES(attendance_status),comment=VALUES(comment),reviewed_by=VALUES(reviewed_by),updated_at=CURRENT_TIMESTAMP", [item.sessionId, item.studentId, item.status, item.comment, access.user.email]);
+    for (const item of parsed) await connection.execute("INSERT INTO student_session_reviews (session_id,student_id,attendance_status,comment,reviewed_by) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE attendance_status=VALUES(attendance_status),comment=IF(VALUES(attendance_status)='absent',VALUES(comment),comment),reviewed_by=VALUES(reviewed_by),updated_at=CURRENT_TIMESTAMP", [item.sessionId, item.studentId, item.status, item.comment, access.user.email]);
   });
   return json({ ok: true, saved: parsed.length });
 }
@@ -678,6 +678,10 @@ async function classRollApi(access: CenterAccess, method: string, body: Body, ur
 async function booksApi(access: CenterAccess, method: string, body: Body, url: URL) {
   const buyerNameColumn=await row("SHOW COLUMNS FROM book_sales LIKE 'buyer_name'");
   if(!buyerNameColumn)await execute("ALTER TABLE book_sales ADD COLUMN buyer_name VARCHAR(255) NULL");
+  const paymentMethodColumn=await row("SHOW COLUMNS FROM book_sales LIKE 'payment_method'");
+  if(!paymentMethodColumn)await execute("ALTER TABLE book_sales ADD COLUMN payment_method VARCHAR(32) NOT NULL DEFAULT 'cash'");
+  const saleCodeColumn=await row("SHOW COLUMNS FROM book_sales LIKE 'sale_code'");
+  if(!saleCodeColumn)await execute("ALTER TABLE book_sales ADD COLUMN sale_code VARCHAR(64) NOT NULL DEFAULT ''");
   if (method === "GET") {
     if (!hasPermission(access,"books.view")) return fail("Bạn không có quyền xem kho sách.",403);
     await execute("CREATE TABLE IF NOT EXISTS book_receipts (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, book_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, unit_cost BIGINT NOT NULL DEFAULT 0, received_on DATE NOT NULL, note VARCHAR(500) NOT NULL DEFAULT '', received_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY book_date (book_id, received_on))");
@@ -697,7 +701,7 @@ async function booksApi(access: CenterAccess, method: string, body: Body, url: U
       const end=new Date(Date.UTC(year,mon,1)).toISOString().slice(0,10);
       monthly=await rows("SELECT b.id,b.title,b.code,(COALESCE(rb.qty,0)-COALESCE(sb.qty,0)) AS opening,COALESCE(ri.qty,0) AS inbound,COALESCE(so.qty,0) AS outbound FROM center_books b LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_receipts WHERE received_on < ? GROUP BY book_id) rb ON rb.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_sales WHERE sold_at < ? GROUP BY book_id) sb ON sb.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_receipts WHERE received_on >= ? AND received_on < ? GROUP BY book_id) ri ON ri.book_id=b.id LEFT JOIN (SELECT book_id,SUM(quantity) qty FROM book_sales WHERE sold_at >= ? AND sold_at < ? GROUP BY book_id) so ON so.book_id=b.id HAVING opening<>0 OR inbound<>0 OR outbound<>0 ORDER BY b.title",[start,start,start,end,start,end]);
     }
-    return json({books:await rows("SELECT id,title,code,publisher,stock,cost_price AS costPrice,sale_price AS salePrice,status FROM center_books ORDER BY title"),sales:await rows("SELECT s.id,s.book_id AS bookId,b.title,s.student_id AS studentId,COALESCE(NULLIF(s.buyer_name,''),st.full_name) AS buyerName,s.quantity,s.unit_price AS unitPrice,s.sold_by AS soldBy,s.sold_at AS soldAt FROM book_sales s JOIN center_books b ON b.id=s.book_id LEFT JOIN students st ON st.id=s.student_id ORDER BY s.id DESC LIMIT 250"),receipts:await rows("SELECT r.id,r.receipt_code AS receiptCode,r.book_id AS bookId,b.title,r.quantity,r.unit_cost AS unitCost,r.received_on AS receivedOn,r.supplier,r.received_by AS receivedBy FROM book_receipts r JOIN center_books b ON b.id=r.book_id ORDER BY r.received_on DESC, r.id DESC LIMIT 100"),monthly});
+    return json({books:await rows("SELECT id,title,code,publisher,stock,cost_price AS costPrice,sale_price AS salePrice,status FROM center_books ORDER BY title"),sales:await rows("SELECT s.id,s.sale_code AS saleCode,s.book_id AS bookId,b.title,s.student_id AS studentId,COALESCE(NULLIF(s.buyer_name,''),st.full_name) AS buyerName,s.quantity,s.unit_price AS unitPrice,s.payment_method AS paymentMethod,s.sold_by AS soldBy,s.sold_at AS soldAt FROM book_sales s JOIN center_books b ON b.id=s.book_id LEFT JOIN students st ON st.id=s.student_id ORDER BY s.id DESC LIMIT 250"),receipts:await rows("SELECT r.id,r.receipt_code AS receiptCode,r.book_id AS bookId,b.title,r.quantity,r.unit_cost AS unitCost,r.received_on AS receivedOn,r.supplier,r.received_by AS receivedBy FROM book_receipts r JOIN center_books b ON b.id=r.book_id ORDER BY r.received_on DESC, r.id DESC LIMIT 100"),monthly});
   }
   await execute("CREATE TABLE IF NOT EXISTS book_receipts (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, book_id BIGINT UNSIGNED NOT NULL, quantity INT NOT NULL, unit_cost BIGINT NOT NULL DEFAULT 0, received_on DATE NOT NULL, note VARCHAR(500) NOT NULL DEFAULT '', received_by VARCHAR(320) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY book_date (book_id, received_on))");
   const hasCost=await row("SHOW COLUMNS FROM book_receipts LIKE 'unit_cost'");
@@ -725,28 +729,56 @@ async function booksApi(access: CenterAccess, method: string, body: Body, url: U
     });
     return json({ok:true},201);
   }
+  if (method === "DELETE" && body.action === "delete_sale") {
+    if (access.role !== "admin") return fail("Chỉ Admin được xóa phiếu bán sách.", 403);
+    const id=num(body.id);
+    const saleCode=text(body.saleCode).slice(0,64);
+    if (!Number.isSafeInteger(id)||id<1) return fail("Không tìm thấy phiếu bán.");
+    const sale=await row<{bookId:number;quantity:number;saleCode:string}>("SELECT book_id AS bookId, quantity, sale_code AS saleCode FROM book_sales WHERE id=?",[id]);
+    if (!sale) return fail("Không tìm thấy phiếu bán.",404);
+    const code=saleCode&&sale.saleCode===saleCode?saleCode:"";
+    const lines=code?await rows<{bookId:number;quantity:number}>("SELECT book_id AS bookId, quantity FROM book_sales WHERE sale_code=?",[code]):[sale];
+    await transaction(async connection=>{
+      for(const line of lines)await connection.execute("UPDATE center_books SET stock=stock+? WHERE id=?",[Number(line.quantity),line.bookId]);
+      if(code)await connection.execute("DELETE FROM book_sales WHERE sale_code=?",[code]);
+      else await connection.execute("DELETE FROM book_sales WHERE id=?",[id]);
+    });
+    return json({ok:true});
+  }
   if (method === "PATCH" && body.action === "update_sale") {
     if (!hasPermission(access,"books.sell")) return fail("Bạn không có quyền sửa phiếu bán sách.",403);
     const id=num(body.id), unitPrice=num(body.unitPrice), buyerName=text(body.buyerName).slice(0,255);
+    const paymentMethod=["cash","bank_transfer","card","other"].includes(String(body.paymentMethod))?String(body.paymentMethod):"cash";
     if (!Number.isSafeInteger(id)||id<1||!Number.isSafeInteger(unitPrice)||unitPrice<0) return fail("Đơn giá bán không hợp lệ.");
-    const sale=await row("SELECT id FROM book_sales WHERE id=?",[id]);
+    const sale=await row<{id:number;saleCode:string}>("SELECT id, sale_code AS saleCode FROM book_sales WHERE id=?",[id]);
     if (!sale) return fail("Không tìm thấy phiếu bán.",404);
-    await execute("UPDATE book_sales SET buyer_name=?, unit_price=? WHERE id=?",[buyerName||null,unitPrice,id]);
+    await execute("UPDATE book_sales SET unit_price=? WHERE id=?",[unitPrice,id]);
+    if(sale.saleCode)await execute("UPDATE book_sales SET buyer_name=?, payment_method=? WHERE sale_code=?",[buyerName||null,paymentMethod,sale.saleCode]);
+    else await execute("UPDATE book_sales SET buyer_name=?, payment_method=? WHERE id=?",[buyerName||null,paymentMethod,id]);
     return json({ok:true});
   }
   if (method === "POST" && body.action === "sell") {
-    const bookId=num(body.bookId), quantity=num(body.quantity), unitPrice=num(body.unitPrice), buyerName=text(body.buyerName).slice(0,255);
-    if (!Number.isSafeInteger(bookId)||bookId<1||!Number.isSafeInteger(quantity)||quantity<1||!Number.isSafeInteger(unitPrice)||unitPrice<0) return fail("Sách, số lượng hoặc giá bán không hợp lệ.");
-    const book=await row<{stock:number}>("SELECT stock FROM center_books WHERE id=? AND status='active'",[bookId]);
-    if(!book)return fail("Không tìm thấy sách đang bán.",404);
-    if(Number(book.stock)<quantity)return fail("Tồn kho không đủ để bán.",409);
-    let saleId=0;
+    const buyerName=text(body.buyerName).slice(0,255);
+    const paymentMethod=["cash","bank_transfer","card","other"].includes(String(body.paymentMethod))?String(body.paymentMethod):"cash";
+    const rawLines=Array.isArray(body.lines)?body.lines:[{bookId:body.bookId,quantity:body.quantity,unitPrice:body.unitPrice}];
+    const lines=rawLines.map(item=>{const line=item as Body;return {bookId:num(line.bookId),quantity:num(line.quantity),unitPrice:num(line.unitPrice)};});
+    if(!lines.length||lines.length>100||lines.some(line=>!Number.isSafeInteger(line.bookId)||line.bookId<1||!Number.isSafeInteger(line.quantity)||line.quantity<1||!Number.isSafeInteger(line.unitPrice)||line.unitPrice<0))return fail("Sách, số lượng hoặc giá bán không hợp lệ.");
+    const needed=new Map<number,number>();
+    for(const line of lines)needed.set(line.bookId,(needed.get(line.bookId)??0)+line.quantity);
+    for(const [bookId,quantity] of needed){
+      const book=await row<{stock:number;title:string}>("SELECT stock, title FROM center_books WHERE id=? AND status='active'",[bookId]);
+      if(!book)return fail("Không tìm thấy sách đang bán.",404);
+      if(Number(book.stock)<quantity)return fail(`Tồn kho không đủ cho ${book.title}.`,409);
+    }
+    const saleCode=`BS-${randomUUID().slice(0,8).toUpperCase()}`;
     await transaction(async connection=>{
-      await connection.execute("UPDATE center_books SET stock=stock-? WHERE id=? AND stock>=?",[quantity,bookId,quantity]);
-      const [insertResult]=await connection.execute("INSERT INTO book_sales (book_id,buyer_name,quantity,unit_price,sold_by) VALUES (?,?,?,?,?)",[bookId,buyerName||null,quantity,unitPrice,access.user.email]);
-      saleId=Number((insertResult as {insertId:number}).insertId);
+      for(const [bookId,quantity] of needed){
+        const [updated]=await connection.execute("UPDATE center_books SET stock=stock-? WHERE id=? AND stock>=?",[quantity,bookId,quantity]);
+        if(Number((updated as {affectedRows:number}).affectedRows)!==1)throw new Error("Tồn kho không đủ để bán.");
+      }
+      for(const line of lines)await connection.execute("INSERT INTO book_sales (sale_code,book_id,buyer_name,quantity,unit_price,payment_method,sold_by) VALUES (?,?,?,?,?,?,?)",[saleCode,line.bookId,buyerName||null,line.quantity,line.unitPrice,paymentMethod,access.user.email]);
     });
-    return json({ok:true,id:saleId},201);
+    return json({ok:true,saleCode},201);
   }
   if(!hasPermission(access,"books.manage"))return fail("Bạn không có quyền sửa danh mục sách.",403);
   const title=text(body.title),code=text(body.code),publisher=text(body.publisher),id=num(body.id);
