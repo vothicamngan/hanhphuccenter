@@ -43,6 +43,17 @@ async function dashboard(access: CenterAccess) {
   return json({ summary: { students: students?.count ?? 0, employees: employees?.count ?? 0, classes: classes?.count ?? 0, present: attendance?.present ?? 0, absent: attendance?.absent ?? 0, lateMinutes: attendance?.lateMinutes ?? 0 }, recentStudents, activeClasses, today });
 }
 
+async function restoreTuitionRollback(connection: Awaited<ReturnType<import("mysql2/promise").Pool["getConnection"]>>, id: number) {
+  const code = `PT-${String(id).padStart(6, "0")}`;
+  const discountNote = `Còn lại sau giảm giá, từ phiếu ${code}`;
+  const balanceNote = `Còn lại từ phiếu ${code}`;
+  await connection.execute("UPDATE student_admissions SET tuition_record_id=? WHERE tuition_record_id IN (SELECT id FROM (SELECT id FROM tuition_records WHERE status='unpaid' AND note IN (?,?)) AS remainder)", [id, discountNote, balanceNote]);
+  await connection.execute("DELETE FROM tuition_payments WHERE tuition_record_id IN (SELECT id FROM (SELECT id FROM tuition_records WHERE status='unpaid' AND note IN (?,?)) AS remainder)", [discountNote, balanceNote]);
+  await connection.execute("DELETE FROM tuition_records WHERE status='unpaid' AND note IN (?,?)", [discountNote, balanceNote]);
+  await connection.execute("DELETE FROM tuition_payments WHERE tuition_record_id=?", [id]);
+  await connection.execute("UPDATE tuition_records SET status='unpaid',paid_at=NULL,paid_by=NULL,paid_by_name=NULL WHERE id=?", [id]);
+}
+
 async function studentsApi(access: CenterAccess, method: string, body: Body) {
   if (method === "GET") {
     const result = access.role === "teacher"
@@ -52,15 +63,16 @@ async function studentsApi(access: CenterAccess, method: string, body: Body) {
   }
   if (!hasPermission(access,"students.manage")) return fail("Bạn không có quyền sửa hồ sơ học viên.", 403);
   if (method === "DELETE") {
+    if (access.role !== "admin") return fail("Chỉ Admin được xóa học viên.", 403);
     const id = num(body.id);
     if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu mã học viên.");
     const student = await row("SELECT id FROM students WHERE id=?", [id]);
     if (!student) return fail("Không tìm thấy học viên.", 404);
-    const history = await row("SELECT (SELECT COUNT(*) FROM tuition_records WHERE student_id=?) AS tuitionCount,(SELECT COUNT(*) FROM student_admissions WHERE student_id=?) AS admissionCount,(SELECT COUNT(*) FROM student_session_reviews WHERE student_id=?) AS attendanceCount,(SELECT COUNT(*) FROM book_sales WHERE student_id=?) AS bookSaleCount", [id,id,id,id]);
-    if (Number(history?.tuitionCount ?? 0) + Number(history?.admissionCount ?? 0) + Number(history?.attendanceCount ?? 0) + Number(history?.bookSaleCount ?? 0) > 0) {
-      return fail("Không thể xóa vì học viên đã có phiếu học phí, tiếp nhận, điểm danh hoặc giao dịch sách. Hãy chuyển trạng thái sang Tạm ngưng để giữ lại lịch sử.", 409);
-    }
+    const history = await row<{tuitionCount:number;bookSaleCount:number}>("SELECT (SELECT COUNT(*) FROM tuition_records WHERE student_id=?) AS tuitionCount,(SELECT COUNT(*) FROM book_sales WHERE student_id=?) AS bookSaleCount", [id,id]);
+    if (Number(history?.tuitionCount ?? 0) > 0 || Number(history?.bookSaleCount ?? 0) > 0) return fail("Không thể xóa vì học viên đã có hóa đơn thu tiền hoặc hóa đơn bán sách.", 409);
     await transaction(async (connection) => {
+      await connection.execute("DELETE FROM student_session_reviews WHERE student_id=?", [id]);
+      await connection.execute("DELETE FROM student_admissions WHERE student_id=?", [id]);
       await connection.execute("DELETE FROM student_enrollments WHERE student_id=?", [id]);
       await connection.execute("DELETE FROM students WHERE id=?", [id]);
     });
@@ -180,7 +192,12 @@ async function classesApi(access: CenterAccess, method: string, body: Body) {
   return fail("Phương thức không được hỗ trợ.", 405);
 }
 
+async function ensureAttendanceApprovals() {
+  await execute("CREATE TABLE IF NOT EXISTS staff_attendance_month_approvals (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, work_month CHAR(7) NOT NULL, approved_by VARCHAR(320) NOT NULL, approved_by_name VARCHAR(255) NOT NULL DEFAULT '', approved_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY work_month (work_month))");
+}
+
 async function attendanceApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  await ensureAttendanceApprovals();
   if (method === "GET") {
     const date = url.searchParams.get("date") || dateInVietnam();
     const shift = text(url.searchParams.get("shift"), "Ca chính") || "Ca chính";
@@ -192,13 +209,30 @@ async function attendanceApi(access: CenterAccess, method: string, body: Body, u
     const entries = access.role === "teacher"
       ? await rows(`${sql}${scheduled ? " AND EXISTS (SELECT 1 FROM work_assignments wa WHERE wa.employee_id=e.id AND wa.work_date=?)" : ""} AND e.id=? ORDER BY e.full_name`, [...params,...(scheduled ? [date] : []),access.employeeId])
       : await rows(`${sql}${scheduled ? " AND EXISTS (SELECT 1 FROM work_assignments wa WHERE wa.employee_id=e.id AND wa.work_date=?)" : ""} ORDER BY e.full_name`, [...params,...(scheduled ? [date] : [])]);
-    return json({ entries, date, shift });
+    const month = date.slice(0, 7);
+    const approval = await row<{approvedByName:string;approvedAt:string}>("SELECT approved_by_name AS approvedByName, approved_at AS approvedAt FROM staff_attendance_month_approvals WHERE work_month=?", [month]);
+    return json({ entries, date, shift, month, approved: Boolean(approval), approvedByName: approval?.approvedByName ?? "", approvedAt: approval?.approvedAt ?? null });
   }
-  if (!hasPermission(access,"attendance.manage")) return fail("Bạn không có quyền ghi chấm công.", 403);
   const date = text(body.date), shift = text(body.shift, "Ca chính") || "Ca chính";
+  const month = /^\d{4}-\d{2}$/.test(text(body.month)) ? text(body.month) : date.slice(0, 7);
+  if (body.action === "approve") {
+    if (!/^\d{4}-\d{2}$/.test(month)) return fail("Tháng chấm công không hợp lệ.");
+    if (access.role !== "admin" && access.role !== "manager") return fail("Chỉ Admin và Quản lý được duyệt chấm công.", 403);
+    if (month > dateInVietnam().slice(0, 7)) return fail("Không duyệt tháng trong tương lai.", 409);
+    const approval = await row("SELECT id FROM staff_attendance_month_approvals WHERE work_month=?", [month]);
+    if (approval) return fail("Tháng này đã được duyệt.", 409);
+    const marked = await row<{count:number}>("SELECT COUNT(*) AS count FROM staff_attendance WHERE DATE_FORMAT(work_date,'%Y-%m')=?", [month]);
+    if (Number(marked?.count ?? 0) < 1) return fail("Tháng này chưa có chấm công để duyệt.");
+    await execute("INSERT INTO staff_attendance_month_approvals (work_month,approved_by,approved_by_name) VALUES (?,?,?)", [month, access.user.email, access.user.displayName]);
+    return json({ ok: true });
+  }
+  if (!validDate(date)) return fail("Ngày chấm công không hợp lệ.");
+  if (date > dateInVietnam()) return fail("Không chấm công cho ngày tương lai.", 409);
+  const approval = await row("SELECT id FROM staff_attendance_month_approvals WHERE work_month=?", [date.slice(0, 7)]);
+  if (!hasPermission(access,"attendance.manage")) return fail("Bạn không có quyền ghi chấm công.", 403);
+  if (approval) return fail("Tháng này đã duyệt, không thể sửa chấm công.", 409);
   const entries = Array.isArray(body.entries) ? body.entries as Body[] : null;
-  if (!validDate(date) || !entries) return fail("Ngày hoặc danh sách chấm công không hợp lệ.");
-  if (date !== dateInVietnam()) return fail("Chấm công chỉ được chỉnh sửa trong ngày hiện tại.", 409);
+  if (!entries) return fail("Ngày hoặc danh sách chấm công không hợp lệ.");
   if (shift === "Theo lịch phân công") {
     for (const entry of entries) if (num(entry.employeeId) && !await row("SELECT id FROM work_assignments WHERE employee_id=? AND work_date=? LIMIT 1",[num(entry.employeeId),date])) return fail("Chỉ chấm công cho nhân viên có lịch phân công trong ngày này.",409);
   }
@@ -347,7 +381,7 @@ function requiredPermission(resource:string,method:string,body:Body):PermissionK
   if(resource==="classes")return method==="GET"?"classes.view":"classes.manage";
   if(resource==="courses")return method==="GET"?"courses.view":"courses.manage";
   if(resource==="attendance/report")return "attendance.report";
-  if(resource==="attendance")return method==="GET"?"attendance.view":"attendance.manage";
+  if(resource==="attendance")return method==="GET"?"attendance.view":body.action==="approve"?"attendance.view":"attendance.manage";
   if(resource==="tuition")return method==="GET"?"tuition.view":"tuition.manage";
   if(resource==="admissions")return method==="GET"?"reception.view":"reception.manage";
   if(resource==="class-program")return method==="GET"?"program.view":"program.manage";
@@ -355,7 +389,7 @@ function requiredPermission(resource:string,method:string,body:Body):PermissionK
   if(resource==="books")return method==="GET"?"books.view":(method==="POST"&&body.action==="sell")||(method==="PATCH"&&body.action==="update_sale")?"books.sell":method==="DELETE"?"books.manage":"books.manage";
   if(resource==="supplies")return method==="GET"?"supplies.view":body.action==="receive"?"supplies.receive":body.action==="issue"?"supplies.issue":"supplies.manage";
   if(resource==="reports/revenue")return "revenue.view";
-  if(resource==="work-assignments")return method==="GET"?"work_schedule.view":"work_schedule.manage";
+  if(resource==="work-assignments")return method==="GET"?"work_schedule.view":body.action==="create_type"?"work_types.manage":"work_schedule.manage";
   return null;
 }
 
@@ -499,8 +533,7 @@ async function tuitionApi(access: CenterAccess, method: string, body: Body) {
       if (admission?.status === "assigned" && access.role !== "admin") return fail("Chỉ Admin mới được hoàn tác khoản thu sau khi đã xếp lớp.", 409);
       if (admission?.status === "assigned") {
         await transaction(async (connection) => {
-          await connection.execute("DELETE FROM tuition_payments WHERE tuition_record_id=?", [id]);
-          await connection.execute("UPDATE tuition_records SET status='unpaid',paid_at=NULL,paid_by=NULL,paid_by_name=NULL WHERE id=?", [id]);
+          await restoreTuitionRollback(connection, id);
           await connection.execute("UPDATE student_admissions SET status='waiting_payment',class_id=NULL,assigned_at=NULL WHERE tuition_record_id=?", [id]);
           await connection.execute("UPDATE student_enrollments SET status='completed' WHERE student_id=? AND class_id=? AND status='active'", [admission.studentId,admission.classId]);
         });
@@ -510,8 +543,8 @@ async function tuitionApi(access: CenterAccess, method: string, body: Body) {
     await transaction(async (connection) => {
       const allowedPaymentMethods = ["cash", "bank_transfer", "card", "other"];
       const paymentMethod = allowedPaymentMethods.includes(String(body.paymentMethod)) ? String(body.paymentMethod) : "cash";
-      if (status === "unpaid") await connection.execute("DELETE FROM tuition_payments WHERE tuition_record_id=?", [id]);
-      await connection.execute("UPDATE tuition_records SET status=?,payment_method=IF(?='paid',?,'cash'),paid_at=IF(?='paid',CURRENT_TIMESTAMP,NULL),paid_by=IF(?='paid',?,NULL),paid_by_name=IF(?='paid',?,NULL) WHERE id=?", [status,status,paymentMethod,status,status,access.user.email,status,access.user.displayName,id]);
+      if (status === "unpaid") await restoreTuitionRollback(connection, id);
+      else await connection.execute("UPDATE tuition_records SET status=?,payment_method=?,paid_at=CURRENT_TIMESTAMP,paid_by=?,paid_by_name=? WHERE id=?", [status,paymentMethod,access.user.email,access.user.displayName,id]);
       await connection.execute("UPDATE student_admissions SET status=?,class_id=IF(?='unpaid',NULL,class_id) WHERE tuition_record_id=? AND status IN ('waiting_payment','waiting_class')", [status === "paid" ? "waiting_class" : "waiting_payment",status,id]);
     });
     return json({ ok: true });
@@ -866,7 +899,15 @@ async function revenueReport(access: CenterAccess, url: URL) {
   return json({month,tuition,bookRevenue:books?.revenue??0,bookGrossProfit:books?.grossProfit??0});
 }
 
+async function ensureWorkTypes() {
+  await execute("CREATE TABLE IF NOT EXISTS work_types (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, code VARCHAR(32) NOT NULL UNIQUE, name VARCHAR(80) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'active', created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+  await execute("INSERT IGNORE INTO work_types (code,name) VALUES ('consulting','Tư vấn'),('assistant','Trợ giảng'),('lead_teacher','Dạy chính')");
+  return rows<{code:string;name:string}>("SELECT code,name FROM work_types WHERE status='active' ORDER BY id");
+}
+
 async function workAssignmentsApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  const workTypes = await ensureWorkTypes();
+  const allowedTypes = new Set(workTypes.map(item => item.code));
   const base = "SELECT w.id,w.employee_id AS employeeId,e.full_name AS employeeName,e.position,w.class_id AS classId,c.name AS className,w.work_date AS workDate,w.start_time AS startTime,w.end_time AS endTime,w.assignment_type AS assignmentType,w.note FROM work_assignments w JOIN employees e ON e.id=w.employee_id LEFT JOIN center_classes c ON c.id=w.class_id";
   if(method==="GET") {
     const month=url.searchParams.get("month");
@@ -878,14 +919,24 @@ async function workAssignmentsApi(access: CenterAccess, method: string, body: Bo
       const assignments=access.role==="teacher"
         ? await rows(`${base} WHERE w.employee_id=? AND w.work_date>=? AND w.work_date<? ORDER BY w.work_date,w.start_time`,[access.employeeId,start,nextMonth+"-01"])
         : await rows(`${base} WHERE w.work_date>=? AND w.work_date<? ORDER BY w.work_date,w.start_time,e.full_name`,[start,nextMonth+"-01"]);
-      return json({assignments,month});
+      return json({assignments,workTypes,month});
     }
     const date=url.searchParams.get("date")||dateInVietnam();
     if(!validDate(date))return fail("Ngày làm việc không hợp lệ.");
     const assignments=access.role==="teacher"
       ? await rows(`${base} WHERE w.employee_id=? AND w.work_date=? ORDER BY w.start_time`,[access.employeeId,date])
       : await rows(`${base} WHERE w.work_date=? ORDER BY w.start_time,e.full_name`,[date]);
-    return json({assignments,date});
+    return json({assignments,workTypes,date});
+  }
+  if(method==="POST"&&body.action==="create_type"){
+    if(!hasPermission(access,"work_types.manage"))return fail("Bạn không có quyền quản lý danh mục loại công việc.",403);
+    const name=text(body.name).slice(0,80);
+    if(name.length<2)return fail("Hãy nhập tên loại công việc.");
+    const base=name.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/đ/g,"d").replace(/[^a-z0-9]+/g,"_").replace(/^_|_$/g,"").slice(0,24)||"loai";
+    let code=base, n=2;
+    while(await row("SELECT id FROM work_types WHERE code=?",[code]))code=(base.slice(0,20)+"_"+n++).slice(0,32);
+    await execute("INSERT INTO work_types (code,name) VALUES (?,?)",[code,name]);
+    return json({code,name},201);
   }
   if(!hasPermission(access,"work_schedule.manage"))return fail("Bạn không có quyền phân công lịch làm việc.",403);
   if(method==="POST"&&Array.isArray(body.assignments)) {
@@ -895,7 +946,7 @@ async function workAssignmentsApi(access: CenterAccess, method: string, body: Bo
     const parsed: {employeeId:number;classId:number|null;workDate:string;startTime:string;endTime:string;assignmentType:string;note:string}[]=[];
     for(const item of items) {
       const employeeId=num(item.employeeId),classId=num(item.classId)||null,workDate=text(item.workDate),startTime=text(item.startTime),endTime=text(item.endTime),assignmentType=text(item.assignmentType),note=text(item.note);
-      if(!Number.isSafeInteger(employeeId)||employeeId<1||!validDate(workDate)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime)||startTime>=endTime||!["consulting","assistant","lead_teacher"].includes(assignmentType))return fail("Kiểm tra nhân viên, ngày, giờ và loại công việc.");
+      if(!Number.isSafeInteger(employeeId)||employeeId<1||!validDate(workDate)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime)||startTime>=endTime||!allowedTypes.has(assignmentType))return fail("Kiểm tra nhân viên, ngày, giờ và loại công việc.");
       if(!await row("SELECT id FROM employees WHERE id=? AND status='active'",[employeeId]))return fail("Nhân viên không tồn tại hoặc đã ngừng hoạt động.");
       if(classId&&!await row("SELECT id FROM center_classes WHERE id=? AND status='active'",[classId]))return fail("Lớp học không tồn tại hoặc đã tạm ngưng.");
       const key=employeeId+"|"+workDate;
@@ -910,7 +961,7 @@ async function workAssignmentsApi(access: CenterAccess, method: string, body: Bo
   }
   const id=num(body.id), employeeId=num(body.employeeId), classId=num(body.classId)||null, workDate=text(body.workDate), startTime=text(body.startTime), endTime=text(body.endTime), assignmentType=text(body.assignmentType), note=text(body.note);
   if(method==="PATCH"&&body.action==="delete") {if(!Number.isSafeInteger(id)||id<1)return fail("Thiếu lịch làm việc.");await execute("DELETE FROM work_assignments WHERE id=?",[id]);return json({ok:true});}
-  if(!Number.isSafeInteger(employeeId)||employeeId<1||!validDate(workDate)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime)||startTime>=endTime||!["consulting","assistant","lead_teacher"].includes(assignmentType))return fail("Kiểm tra nhân viên, ngày, giờ và loại công việc.");
+  if(!Number.isSafeInteger(employeeId)||employeeId<1||!validDate(workDate)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime)||startTime>=endTime||!allowedTypes.has(assignmentType))return fail("Kiểm tra nhân viên, ngày, giờ và loại công việc.");
   if(!await row("SELECT id FROM employees WHERE id=? AND status='active'",[employeeId]))return fail("Nhân viên không tồn tại hoặc đã ngừng hoạt động.");
   if(classId&&!await row("SELECT id FROM center_classes WHERE id=? AND status='active'",[classId]))return fail("Lớp học không tồn tại hoặc đã tạm ngưng.");
   const overlap=await row("SELECT id FROM work_assignments WHERE employee_id=? AND work_date=? AND start_time<? AND end_time>? AND id<>? LIMIT 1",[employeeId,workDate,endTime,startTime,id||0]);
