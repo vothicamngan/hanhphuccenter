@@ -252,6 +252,15 @@ async function attendanceApi(access: CenterAccess, method: string, body: Body, u
 async function attendanceReport(access: CenterAccess, url: URL) {
   const month = url.searchParams.get("month") || dateInVietnam().slice(0,7);
   if (!/^\d{4}-\d{2}$/.test(month)) return fail("Tháng báo cáo không hợp lệ.");
+  const employeeId = Number(url.searchParams.get("employeeId") || 0);
+  if (employeeId > 0) {
+    if (access.role === "teacher" && employeeId !== access.employeeId) return fail("Bạn chỉ xem được chấm công của mình.", 403);
+    const employee = await row<{fullName:string;code:string;position:string}>("SELECT full_name AS fullName, code, position FROM employees WHERE id=?", [employeeId]);
+    if (!employee) return fail("Không tìm thấy nhân sự.", 404);
+    const days = await rows<{workDate:string;shiftName:string;status:string;lateMinutes:number;note:string}>("SELECT DATE_FORMAT(work_date,'%Y-%m-%d') AS workDate, shift_name AS shiftName, status, late_minutes AS lateMinutes, note FROM staff_attendance WHERE employee_id=? AND DATE_FORMAT(work_date,'%Y-%m')=? ORDER BY work_date, shift_name", [employeeId, month]);
+    const shifts = await rows<{workDate:string;startTime:string;endTime:string;assignmentType:string}>("SELECT DATE_FORMAT(work_date,'%Y-%m-%d') AS workDate, TIME_FORMAT(start_time,'%H:%i') AS startTime, TIME_FORMAT(end_time,'%H:%i') AS endTime, assignment_type AS assignmentType FROM work_assignments WHERE employee_id=? AND DATE_FORMAT(work_date,'%Y-%m')=? ORDER BY work_date, start_time", [employeeId, month]);
+    return json({ month, employee, days, shifts });
+  }
   const sql = "SELECT e.id AS employeeId,e.code,e.full_name AS fullName,e.position,COUNT(DISTINCT CASE WHEN a.status='present' THEN a.work_date END) AS presentDays,COUNT(DISTINCT CASE WHEN a.status='absent' THEN a.work_date END) AS absentDays,SUM(CASE WHEN a.status='present' AND a.late_minutes>0 THEN 1 ELSE 0 END) AS lateCount,SUM(CASE WHEN a.status='present' THEN a.late_minutes ELSE 0 END) AS lateMinutes FROM employees e LEFT JOIN staff_attendance a ON a.employee_id=e.id AND DATE_FORMAT(a.work_date,'%Y-%m')=?";
   const hoursSql = "SELECT w.employee_id AS employeeId,w.assignment_type AS assignmentType,SUM(TIMESTAMPDIFF(MINUTE,w.start_time,w.end_time)) AS minutes FROM work_assignments w JOIN staff_attendance a ON a.employee_id=w.employee_id AND a.work_date=w.work_date AND a.status='present' WHERE DATE_FORMAT(w.work_date,'%Y-%m')=?";
   const [employees, hours] = access.role === "teacher"
