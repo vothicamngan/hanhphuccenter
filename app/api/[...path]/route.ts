@@ -258,7 +258,7 @@ async function attendanceReport(access: CenterAccess, url: URL) {
     const employee = await row<{fullName:string;code:string;position:string}>("SELECT full_name AS fullName, code, position FROM employees WHERE id=?", [employeeId]);
     if (!employee) return fail("Không tìm thấy nhân sự.", 404);
     const days = await rows<{workDate:string;shiftName:string;status:string;lateMinutes:number;note:string}>("SELECT DATE_FORMAT(work_date,'%Y-%m-%d') AS workDate, shift_name AS shiftName, status, late_minutes AS lateMinutes, note FROM staff_attendance WHERE employee_id=? AND DATE_FORMAT(work_date,'%Y-%m')=? ORDER BY work_date, shift_name", [employeeId, month]);
-    const shifts = await rows<{workDate:string;startTime:string;endTime:string;assignmentType:string}>("SELECT DATE_FORMAT(work_date,'%Y-%m-%d') AS workDate, TIME_FORMAT(start_time,'%H:%i') AS startTime, TIME_FORMAT(end_time,'%H:%i') AS endTime, assignment_type AS assignmentType FROM work_assignments WHERE employee_id=? AND DATE_FORMAT(work_date,'%Y-%m')=? ORDER BY work_date, start_time", [employeeId, month]);
+    const shifts = await rows<{workDate:string;startTime:string;endTime:string;assignmentType:string;assignmentTypeName:string}>("SELECT DATE_FORMAT(w.work_date,'%Y-%m-%d') AS workDate, TIME_FORMAT(w.start_time,'%H:%i') AS startTime, TIME_FORMAT(w.end_time,'%H:%i') AS endTime, w.assignment_type AS assignmentType, COALESCE(t.name, w.assignment_type) AS assignmentTypeName FROM work_assignments w LEFT JOIN work_types t ON t.code=w.assignment_type WHERE w.employee_id=? AND DATE_FORMAT(w.work_date,'%Y-%m')=? ORDER BY w.work_date, w.start_time", [employeeId, month]);
     return json({ month, employee, days, shifts });
   }
   const sql = "SELECT e.id AS employeeId,e.code,e.full_name AS fullName,e.position,COUNT(DISTINCT CASE WHEN a.status='present' THEN a.work_date END) AS presentDays,COUNT(DISTINCT CASE WHEN a.status='absent' THEN a.work_date END) AS absentDays,SUM(CASE WHEN a.status='present' AND a.late_minutes>0 THEN 1 ELSE 0 END) AS lateCount,SUM(CASE WHEN a.status='present' THEN a.late_minutes ELSE 0 END) AS lateMinutes FROM employees e LEFT JOIN staff_attendance a ON a.employee_id=e.id AND DATE_FORMAT(a.work_date,'%Y-%m')=?";
@@ -278,10 +278,14 @@ async function attendanceReport(access: CenterAccess, url: URL) {
     current[row.assignmentType] = Number(row.minutes) || 0;
     byEmployee.set(Number(row.employeeId), current);
   }
+  const typeRows = await rows<{code:string;name:string}>("SELECT code, name FROM work_types ORDER BY id");
+  const typeName = new Map(typeRows.map(item => [item.code, item.name]));
+  const order = ["consulting","assistant","lead_teacher"];
+  for (const item of typeRows) if (!order.includes(item.code)) order.push(item.code);
+  for (const bucket of byEmployee.values()) for (const code of Object.keys(bucket)) if (!order.includes(code)) order.push(code);
   const report = (employees as Array<Record<string, unknown>>).map(employee => {
     const minutes = byEmployee.get(Number(employee.employeeId)) ?? {};
     const late = Number(employee.lateMinutes) || 0;
-    const order = ["consulting","assistant","lead_teacher"];
     const remaining = {...minutes};
     let deduct = late;
     for (const type of order) {
@@ -290,10 +294,9 @@ async function attendanceReport(access: CenterAccess, url: URL) {
       deduct -= used;
     }
     const hoursOf = (type: string) => Math.round(((remaining[type] ?? 0) / 60) * 100) / 100;
-    const consultingHours = hoursOf("consulting");
-    const assistantHours = hoursOf("assistant");
-    const leadTeacherHours = hoursOf("lead_teacher");
-    return {...employee, consultingHours, assistantHours, leadTeacherHours, workedHours: Math.round((consultingHours + assistantHours + leadTeacherHours) * 100) / 100};
+    const typeHours = order.map(code => ({ code, name: typeName.get(code) || code, hours: hoursOf(code) }));
+    const workedMinutes = order.reduce((sum, type) => sum + (remaining[type] ?? 0), 0);
+    return {...employee, consultingHours: hoursOf("consulting"), assistantHours: hoursOf("assistant"), leadTeacherHours: hoursOf("lead_teacher"), typeHours, workedHours: Math.round((workedMinutes / 60) * 100) / 100};
   });
   return json({ month, employees: report });
 }
