@@ -80,7 +80,7 @@ async function normalizeStartSessionNumber(classId: number, startSessionNumber: 
   return normalized;
 }
 
-async function enrollStudent(classId: number, studentId: number, startSessionNumber = 1) {
+async function enrollStudent(classId: number, studentId: number, startSessionNumber: unknown = 1) {
   const start = await normalizeStartSessionNumber(classId, startSessionNumber);
   await execute("INSERT INTO student_enrollments (student_id,class_id,status,start_session_number) VALUES (?,?, 'active',?) ON DUPLICATE KEY UPDATE status='active',start_session_number=VALUES(start_session_number)",[studentId,classId,start]);
 }

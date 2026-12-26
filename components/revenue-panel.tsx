@@ -65,21 +65,21 @@ export default function RevenuePanel() {
     const monthLabel = `${month.slice(5)}/${month.slice(0, 4)}`;
     const lines: string[][] = [
       ["Báo cáo doanh thu", monthLabel],
-      ["Học phí đã thu", total],
-      ["Doanh thu bán sách", bookRevenue],
-      ["Lãi gộp sách", bookGrossProfit],
+      ["Học phí đã thu", String(total)],
+      ["Doanh thu bán sách", String(bookRevenue)],
+      ["Lãi gộp sách", String(bookGrossProfit)],
       [],
       ["Tổng hợp thu học phí theo ngày"],
       ["Ngày thu", "Số phiếu", "Tổng tiền"],
-      ...days.map(day => [dmY(day.paidDate), day.receipts, day.revenue]),
+      ...days.map(day => [dmY(day.paidDate), String(day.receipts), String(day.revenue)]),
       [],
       ["Doanh thu học phí theo người tiếp nhận"],
       ["Người tiếp nhận", "Số lần thu", "Học viên", "Doanh thu"],
-      ...referrers.map(row => [row.referrerName, row.receipts, row.students, row.revenue]),
+      ...referrers.map(row => [row.referrerName, String(row.receipts), String(row.students), String(row.revenue)]),
       [],
       ["Chi tiết theo ngày và hình thức thanh toán"],
       ["Ngày", "Hình thức", "Phiếu thu", "Doanh thu"],
-      ...methods.map(row => [dmY(row.paidDate), methodName(row.paymentMethod), row.receipts, row.revenue]),
+      ...methods.map(row => [dmY(row.paidDate), methodName(row.paymentMethod), String(row.receipts), String(row.revenue)]),
     ];
     const csv = "\uFEFF" + lines.map(line => line.map(csvCell).join(",")).join("\r\n");
     const link = document.createElement("a");
