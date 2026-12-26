@@ -22,9 +22,67 @@ function generateClassDates(startDate:string,weekdays:number[],count:number):str
   return dates;
 }
 
+function parseWeekdaysFromSchedule(schedule: string) {
+  return [...new Set(Object.keys(weekdayLabels).map(Number).filter(day => schedule.includes(weekdayLabels[day])))].filter(day => day >= 1 && day <= 7).sort((a, b) => a - b);
+}
+
+function isClassLessonDay(isoDate: string, weekdays: number[]) {
+  const date = new Date(`${isoDate}T00:00:00Z`);
+  const isoWeekday = date.getUTCDay() || 7;
+  return weekdays.includes(isoWeekday) && !isVietnameseHoliday(isoDate);
+}
+
+function shiftClassLessonDate(fromDate: string, weekdays: number[], direction: 1 | -1) {
+  const date = new Date(`${fromDate}T00:00:00Z`);
+  for (let scanned = 0; scanned < 366; scanned++) {
+    date.setUTCDate(date.getUTCDate() + direction);
+    const isoDate = date.toISOString().slice(0, 10);
+    const isoWeekday = date.getUTCDay() || 7;
+    if (weekdays.includes(isoWeekday) && !isVietnameseHoliday(isoDate)) return isoDate;
+  }
+  return fromDate;
+}
+
+function rebuildSessionDates(anchorSessionNumber: number, anchorDate: string, sessionNumbers: number[], weekdays: number[]) {
+  const sorted = [...sessionNumbers].sort((a, b) => a - b);
+  const dates: Record<number, string> = { [anchorSessionNumber]: anchorDate };
+  let cursor = anchorDate;
+  for (const number of sorted) {
+    if (number > anchorSessionNumber) {
+      cursor = shiftClassLessonDate(cursor, weekdays, 1);
+      dates[number] = cursor;
+    }
+  }
+  cursor = anchorDate;
+  for (const number of [...sorted].reverse()) {
+    if (number < anchorSessionNumber) {
+      cursor = shiftClassLessonDate(cursor, weekdays, -1);
+      dates[number] = cursor;
+    }
+  }
+  return dates;
+}
+
 async function bodyOf(request: Request): Promise<Body> {
   try { const body = await request.json(); return body && typeof body === "object" && !Array.isArray(body) ? body as Body : {}; }
   catch { return {}; }
+}
+
+async function ensureEnrollmentSchema() {
+  await ensureColumn("student_enrollments", "start_session_number", "INT NOT NULL DEFAULT 1");
+}
+
+async function normalizeStartSessionNumber(classId: number, startSessionNumber: unknown) {
+  await ensureEnrollmentSchema();
+  const maxSession = Number((await row<{maxSession:number}>("SELECT COALESCE(MAX(session_number),0) AS maxSession FROM class_program_sessions WHERE class_id=?",[classId]))?.maxSession ?? 0);
+  const start = Number.isFinite(Number(startSessionNumber)) && Number(startSessionNumber) > 0 ? Math.floor(Number(startSessionNumber)) : 1;
+  const normalized = maxSession > 0 ? Math.min(Math.max(1, start), maxSession) : Math.max(1, start);
+  return normalized;
+}
+
+async function enrollStudent(classId: number, studentId: number, startSessionNumber = 1) {
+  const start = await normalizeStartSessionNumber(classId, startSessionNumber);
+  await execute("INSERT INTO student_enrollments (student_id,class_id,status,start_session_number) VALUES (?,?, 'active',?) ON DUPLICATE KEY UPDATE status='active',start_session_number=VALUES(start_session_number)",[studentId,classId,start]);
 }
 
 async function nextStudentCode() { return nextCode("student_code_sequence", "HV"); }
@@ -57,8 +115,8 @@ async function restoreTuitionRollback(connection: Awaited<ReturnType<import("mys
 async function studentsApi(access: CenterAccess, method: string, body: Body) {
   if (method === "GET") {
     const result = access.role === "teacher"
-      ? await rows("SELECT s.id,s.code,s.full_name AS fullName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,s.status,s.note,GROUP_CONCAT(c.name SEPARATOR ', ') AS classNames,MAX(c.id) AS classId FROM students s JOIN student_enrollments se ON se.student_id=s.id AND se.status='active' JOIN center_classes c ON c.id=se.class_id WHERE c.teacher_id=? GROUP BY s.id ORDER BY s.full_name", [access.employeeId])
-      : await rows("SELECT s.id,s.code,s.full_name AS fullName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,s.status,s.note,GROUP_CONCAT(c.name SEPARATOR ', ') AS classNames,MAX(c.id) AS classId FROM students s LEFT JOIN student_enrollments se ON se.student_id=s.id AND se.status='active' LEFT JOIN center_classes c ON c.id=se.class_id GROUP BY s.id ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END,s.full_name");
+      ? await rows("SELECT s.id,s.code,s.full_name AS fullName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,s.status,s.note,GROUP_CONCAT(c.name SEPARATOR ', ') AS classNames,MAX(c.id) AS classId,COALESCE(MAX(se.start_session_number),1) AS startSessionNumber FROM students s JOIN student_enrollments se ON se.student_id=s.id AND se.status='active' JOIN center_classes c ON c.id=se.class_id WHERE c.teacher_id=? GROUP BY s.id ORDER BY s.full_name", [access.employeeId])
+      : await rows("SELECT s.id,s.code,s.full_name AS fullName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,s.status,s.note,GROUP_CONCAT(c.name SEPARATOR ', ') AS classNames,MAX(c.id) AS classId,COALESCE(MAX(se.start_session_number),1) AS startSessionNumber FROM students s LEFT JOIN student_enrollments se ON se.student_id=s.id AND se.status='active' LEFT JOIN center_classes c ON c.id=se.class_id GROUP BY s.id ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END,s.full_name");
     return json({ students: result });
   }
   if (!hasPermission(access,"students.manage")) return fail("Bạn không có quyền sửa hồ sơ học viên.", 403);
@@ -84,7 +142,7 @@ async function studentsApi(access: CenterAccess, method: string, body: Body) {
     const code = await nextStudentCode();
     const result = await execute("INSERT INTO students (code,full_name,phone,guardian_name,guardian_phone,status,note) VALUES (?,?,?,?,?,'active',?)", [code,name,text(body.phone),text(body.guardianName),text(body.guardianPhone),text(body.note)]);
     const classId = num(body.classId);
-    if (classId > 0) await execute("INSERT INTO student_enrollments (student_id,class_id,status) VALUES (?,?,'active')", [result.insertId,classId]);
+    if (classId > 0) await enrollStudent(classId, Number(result.insertId), body.startSessionNumber);
     return json({ id: result.insertId, code, fullName: name }, 201);
   }
   if (method === "PATCH") {
@@ -95,7 +153,10 @@ async function studentsApi(access: CenterAccess, method: string, body: Body) {
       if (body.classId !== undefined) {
         await connection.execute("UPDATE student_enrollments SET status='completed' WHERE student_id=? AND status='active'", [id]);
         const classId = num(body.classId);
-        if (classId > 0) await connection.execute("INSERT INTO student_enrollments (student_id,class_id,status) VALUES (?,?,'active') ON DUPLICATE KEY UPDATE status='active'", [id,classId]);
+        if (classId > 0) {
+          const start = await normalizeStartSessionNumber(classId, body.startSessionNumber);
+          await connection.execute("INSERT INTO student_enrollments (student_id,class_id,status,start_session_number) VALUES (?,?, 'active',?) ON DUPLICATE KEY UPDATE status='active',start_session_number=VALUES(start_session_number)", [id, classId, start]);
+        }
       }
     });
     return json({ ok: true });
@@ -601,8 +662,9 @@ async function admissionsApi(access: CenterAccess, method: string, body: Body) {
       const classroom = await row("SELECT id,capacity,(SELECT COUNT(*) FROM student_enrollments se WHERE se.class_id=center_classes.id AND se.status='active') AS studentCount FROM center_classes WHERE id=? AND status='active' AND LOWER(TRIM(course_name))=LOWER(TRIM(?)) LIMIT 1", [classId,admission.courseName]);
       if (!classroom) return fail("Lớp không khớp khóa học hoặc đang tạm ngưng.");
       if (num(classroom.studentCount) >= num(classroom.capacity)) return fail("Lớp đã đủ sĩ số.", 409);
+      const startSessionNumber = await normalizeStartSessionNumber(classId, body.startSessionNumber);
       await transaction(async (connection) => {
-        await connection.execute("INSERT INTO student_enrollments (student_id,class_id,status) VALUES (?,?,'active') ON DUPLICATE KEY UPDATE status='active'", [admission.studentId,classId]);
+        await connection.execute("INSERT INTO student_enrollments (student_id,class_id,status,start_session_number) VALUES (?,?, 'active',?) ON DUPLICATE KEY UPDATE status='active',start_session_number=VALUES(start_session_number)", [admission.studentId,classId,startSessionNumber]);
         await connection.execute("UPDATE student_admissions SET status='assigned',class_id=?,assigned_at=CURRENT_TIMESTAMP WHERE id=?", [classId,id]);
       });
       return json({ ok: true });
@@ -621,7 +683,7 @@ async function classProgramApi(access: CenterAccess, method: string, body: Body,
     if (access.role === "teacher" && Number(classroom.teacherId) !== access.employeeId) return fail("Bạn không được xem lớp học này.",403);
     const [sessions, students] = await Promise.all([
       rows("SELECT s.id,s.session_number AS sessionNumber,s.title,s.content,s.class_review AS classReview,DATE_FORMAT(s.lesson_date,'%Y-%m-%d') AS lessonDate FROM class_program_sessions s WHERE s.class_id=? ORDER BY s.session_number", [classId]),
-      rows("SELECT st.id,st.code,st.full_name AS fullName FROM students st JOIN student_enrollments e ON e.student_id=st.id AND e.status='active' WHERE e.class_id=? ORDER BY st.full_name", [classId]),
+      rows("SELECT st.id,st.code,st.full_name AS fullName,COALESCE(e.start_session_number,1) AS startSessionNumber FROM students st JOIN student_enrollments e ON e.student_id=st.id AND e.status='active' WHERE e.class_id=? ORDER BY st.full_name", [classId]),
     ]);
     const reviews = sessions.length ? await rows(`SELECT r.id,r.session_id AS sessionId,r.student_id AS studentId,r.attendance_status AS attendanceStatus,r.score,r.comment,r.reviewed_by AS reviewedBy FROM student_session_reviews r WHERE r.session_id IN (${sessions.map(()=>"?").join(",")})`, sessions.map(s=>Number(s.id))) : [];
     return json({sessions,students,reviews});
@@ -640,21 +702,48 @@ async function classProgramApi(access: CenterAccess, method: string, body: Body,
     return json({ok:true});
   }
   if (method === "POST") {
-    if (!hasPermission(access,"program.manage")) return fail("Bạn không có quyền tạo khung chương trình.",403);
+    if (!hasPermission(access,"program.manage")) return fail("Bạn không có quyền sửa khung chương trình.",403);
     const title=text(body.title), content=text(body.content);
-    const lessonDate=text(body.lessonDate) || null;
+    const lessonDateInput=text(body.lessonDate);
+    const lessonDate=lessonDateInput?lessonDateInput:null;
     if (!Number.isSafeInteger(sessionNumber)||sessionNumber<1||!title) return fail("Hãy nhập buổi học và tên nội dung.");
     if (lessonDate && !validDate(lessonDate)) return fail("Ngày học không hợp lệ.");
-    await execute("INSERT INTO class_program_sessions (class_id,session_number,title,content,lesson_date) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE title=VALUES(title),content=VALUES(content),lesson_date=VALUES(lesson_date)",[classId,sessionNumber,title,content,lessonDate]);
-    return json({ok:true},201);
+    const classSchedule=await row<{schedule:string}>("SELECT schedule FROM center_classes WHERE id=?",[classId]);
+    const weekdays=parseWeekdaysFromSchedule(classSchedule?.schedule??"");
+    const existingSessions=await rows<{sessionNumber:number}>("SELECT session_number AS sessionNumber FROM class_program_sessions WHERE class_id=? ORDER BY session_number",[classId]);
+    const sessionNumbers=[...new Set([...existingSessions.map(item => Number(item.sessionNumber)), sessionNumber])].sort((a, b) => a - b);
+    const shouldReschedule=Boolean(lessonDate&&weekdays.length>=1&&sessionNumbers.length>=1);
+    if(shouldReschedule&&!isClassLessonDay(lessonDate!,weekdays)) {
+      return fail(`Ngày học phải rơi vào ${weekdays.map(day => weekdayLabels[day]).join(", ")} theo lịch lớp.`);
+    }
+  const saveSession=async(connection: Awaited<ReturnType<import("mysql2/promise").Pool["getConnection"]>>)=>{
+      if(shouldReschedule){
+        const dates=rebuildSessionDates(sessionNumber,lessonDate!,sessionNumbers,weekdays);
+        for(const number of sessionNumbers){
+          const date=dates[number]??null;
+          const rowTitle=number===sessionNumber?title:`Buổi ${number}`;
+          const rowContent=number===sessionNumber?content:"";
+          const found=existingSessions.find(item=>Number(item.sessionNumber)===number);
+          if(found){
+            if(number===sessionNumber) await connection.execute("UPDATE class_program_sessions SET title=?,content=?,lesson_date=? WHERE class_id=? AND session_number=?",[title,content,date,classId,number]);
+            else await connection.execute("UPDATE class_program_sessions SET lesson_date=? WHERE class_id=? AND session_number=?",[date,classId,number]);
+          }else await connection.execute("INSERT INTO class_program_sessions (class_id,session_number,title,content,lesson_date) VALUES (?,?,?,?,?)",[classId,number,rowTitle,rowContent,date]);
+        }
+        return;
+      }
+      await connection.execute("INSERT INTO class_program_sessions (class_id,session_number,title,content,lesson_date) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE title=VALUES(title),content=VALUES(content),lesson_date=VALUES(lesson_date)",[classId,sessionNumber,title,content,lessonDate]);
+    };
+    await transaction(saveSession);
+    return json({ok:true,rescheduled:shouldReschedule},201);
   }
   if (method === "PATCH") {
     if (!hasPermission(access,"program.manage")) return fail("Bạn không có quyền ghi đánh giá buổi học.",403);
     const sessionId=num(body.sessionId), studentId=num(body.studentId);
     if (!Number.isSafeInteger(sessionId)||sessionId<1||!Number.isSafeInteger(studentId)||studentId<1) return fail("Thiếu thông tin buổi học hoặc học viên.");
-    const session=await row("SELECT id FROM class_program_sessions WHERE id=? AND class_id=?",[sessionId,classId]);
-    const enrolled=await row("SELECT id FROM student_enrollments WHERE student_id=? AND class_id=? AND status='active'",[studentId,classId]);
+    const session=await row<{id:number;sessionNumber:number}>("SELECT id,session_number AS sessionNumber FROM class_program_sessions WHERE id=? AND class_id=?",[sessionId,classId]);
+    const enrolled=await row<{id:number;startSessionNumber:number}>("SELECT id,COALESCE(start_session_number,1) AS startSessionNumber FROM student_enrollments WHERE student_id=? AND class_id=? AND status='active'",[studentId,classId]);
     if (!session||!enrolled) return fail("Học viên chưa được xếp vào lớp này.",409);
+    if (Number(session.sessionNumber) < Number(enrolled.startSessionNumber)) return fail("Học viên chỉ tham gia từ buổi "+enrolled.startSessionNumber+" trở đi.",409);
     const attendanceStatus=["present","absent","makeup"].includes(String(body.attendanceStatus))?String(body.attendanceStatus):"present";
     const score=body.score===""||body.score===null||body.score===undefined?null:num(body.score);
     if(score!==null&&(!Number.isFinite(score)||score<0||score>10))return fail("Điểm đánh giá phải từ 0 đến 10.");
@@ -677,14 +766,14 @@ async function classRollApi(access: CenterAccess, method: string, body: Body, ur
     const classIds = [...new Set(sessions.map(s => Number(s.classId)))];
     const sessionIds = sessions.map(s => Number(s.sessionId));
     const [students, reviews] = await Promise.all([
-      rows<{classId:number;id:number;code:string;fullName:string}>(`SELECT e.class_id AS classId,st.id,st.code,st.full_name AS fullName FROM student_enrollments e JOIN students st ON st.id=e.student_id WHERE e.status='active' AND e.class_id IN (${classIds.map(() => "?").join(",")}) ORDER BY st.full_name`, classIds),
+      rows<{classId:number;id:number;code:string;fullName:string;startSessionNumber:number}>(`SELECT e.class_id AS classId,st.id,st.code,st.full_name AS fullName,COALESCE(e.start_session_number,1) AS startSessionNumber FROM student_enrollments e JOIN students st ON st.id=e.student_id WHERE e.status='active' AND e.class_id IN (${classIds.map(() => "?").join(",")}) ORDER BY st.full_name`, classIds),
       rows<{sessionId:number;studentId:number;attendanceStatus:string;comment:string}>(`SELECT session_id AS sessionId,student_id AS studentId,attendance_status AS attendanceStatus,comment FROM student_session_reviews WHERE session_id IN (${sessionIds.map(() => "?").join(",")})`, sessionIds),
     ]);
     const classes = sessions.map(session => ({
       ...session,
       startTime: String(session.startTime ?? "").slice(0, 5),
       endTime: String(session.endTime ?? "").slice(0, 5),
-      students: students.filter(student => Number(student.classId) === Number(session.classId)).map(student => {
+      students: students.filter(student => Number(student.classId) === Number(session.classId) && Number(session.sessionNumber) >= Number(student.startSessionNumber)).map(student => {
         const review = reviews.find(item => Number(item.sessionId) === Number(session.sessionId) && Number(item.studentId) === Number(student.id));
         return {
           id: Number(student.id),
@@ -709,10 +798,12 @@ async function classRollApi(access: CenterAccess, method: string, body: Body, ur
     parsed.push({ sessionId, studentId, status, comment });
   }
   for (const item of parsed) {
-    const session = await row<{classId:number;teacherId:number|null}>("SELECT s.class_id AS classId,c.teacher_id AS teacherId FROM class_program_sessions s JOIN center_classes c ON c.id=s.class_id WHERE s.id=? AND DATE_FORMAT(s.lesson_date,'%Y-%m-%d')=? AND c.status='active'", [item.sessionId, date]);
+    const session = await row<{classId:number;teacherId:number|null;sessionNumber:number}>("SELECT s.class_id AS classId,s.session_number AS sessionNumber,c.teacher_id AS teacherId FROM class_program_sessions s JOIN center_classes c ON c.id=s.class_id WHERE s.id=? AND DATE_FORMAT(s.lesson_date,'%Y-%m-%d')=? AND c.status='active'", [item.sessionId, date]);
     if (!session) return fail("Buổi học không thuộc ngày đã chọn.", 404);
     if (access.role === "teacher" && Number(session.teacherId) !== access.employeeId) return fail("Bạn không được điểm danh lớp này.", 403);
-    if (!await row("SELECT id FROM student_enrollments WHERE student_id=? AND class_id=? AND status='active'", [item.studentId, session.classId])) return fail("Học viên chưa được xếp vào lớp này.", 409);
+    const enrolled = await row<{id:number;startSessionNumber:number}>("SELECT id,COALESCE(start_session_number,1) AS startSessionNumber FROM student_enrollments WHERE student_id=? AND class_id=? AND status='active'", [item.studentId, session.classId]);
+    if (!enrolled) return fail("Học viên chưa được xếp vào lớp này.", 409);
+    if (Number(session.sessionNumber) < Number(enrolled.startSessionNumber)) return fail("Học viên chỉ tham gia từ buổi "+enrolled.startSessionNumber+" trở đi.", 409);
   }
   await transaction(async connection => {
     for (const item of parsed) await connection.execute("INSERT INTO student_session_reviews (session_id,student_id,attendance_status,comment,reviewed_by) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE attendance_status=VALUES(attendance_status),comment=IF(VALUES(attendance_status)='absent',VALUES(comment),comment),reviewed_by=VALUES(reviewed_by),updated_at=CURRENT_TIMESTAMP", [item.sessionId, item.studentId, item.status, item.comment, access.user.email]);
@@ -899,16 +990,93 @@ async function suppliesApi(access: CenterAccess, method: string, body: Body, url
   return fail("Phương thức không được hỗ trợ.",405);
 }
 
+async function tableHasColumn(table: string, column: string) {
+  return Boolean(await row("SELECT 1 AS ok FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=? LIMIT 1", [table, column]));
+}
+
+async function tableExists(table: string) {
+  return Boolean(await row("SELECT 1 AS ok FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? LIMIT 1", [table]));
+}
+
+async function ensureColumn(table: string, column: string, definition: string) {
+  if (!await tableExists(table)) return;
+  if (!await tableHasColumn(table, column)) await execute(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);
+}
+
+async function ensureRevenueSchema() {
+  await execute("CREATE TABLE IF NOT EXISTS tuition_payments (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, tuition_record_id BIGINT UNSIGNED NOT NULL, amount BIGINT NOT NULL, payment_method VARCHAR(32) NOT NULL DEFAULT 'cash', paid_by VARCHAR(320) NOT NULL, paid_by_name VARCHAR(255) NOT NULL DEFAULT '', note VARCHAR(1000) NOT NULL DEFAULT '', paid_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY tuition_record_id (tuition_record_id), KEY paid_at (paid_at))");
+  await ensureColumn("tuition_records", "payment_method", "VARCHAR(32) NOT NULL DEFAULT 'cash'");
+  await ensureColumn("tuition_records", "paid_by_name", "VARCHAR(255) NULL");
+  await ensureColumn("tuition_records", "paid_by", "VARCHAR(320) NULL");
+  await ensureColumn("student_admissions", "referrer_employee_id", "BIGINT UNSIGNED NULL");
+}
+
+const revenueAmount = (value: unknown) => Number(value) || 0;
+
+function tuitionPaymentSubquery(paymentMethodExpr: string) {
+  return `(SELECT tp.tuition_record_id,tp.amount,tp.payment_method,tp.paid_by_name,tp.paid_at FROM tuition_payments tp WHERE DATE_FORMAT(tp.paid_at,'%Y-%m')=? UNION ALL SELECT tr.id,tr.final_amount,${paymentMethodExpr},COALESCE(tr.paid_by_name,''),tr.paid_at FROM tuition_records tr WHERE tr.status='paid' AND DATE_FORMAT(tr.paid_at,'%Y-%m')=? AND NOT EXISTS (SELECT 1 FROM tuition_payments tpx WHERE tpx.tuition_record_id=tr.id))`;
+}
+
 async function revenueReport(access: CenterAccess, url: URL) {
   if(!hasPermission(access,"revenue.view"))return fail("Bạn không có quyền xem báo cáo doanh thu.",403);
   const month=url.searchParams.get("month")||dateInVietnam().slice(0,7);
-  if(!/^\\d{4}-\\d{2}$/.test(month))return fail("Tháng báo cáo không hợp lệ.");
-  const paymentMethodColumn=await rows("SHOW COLUMNS FROM tuition_records LIKE 'payment_method'");
-  await execute("CREATE TABLE IF NOT EXISTS tuition_payments (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, tuition_record_id BIGINT UNSIGNED NOT NULL, amount BIGINT NOT NULL, payment_method VARCHAR(32) NOT NULL DEFAULT 'cash', paid_by VARCHAR(320) NOT NULL, paid_by_name VARCHAR(255) NOT NULL DEFAULT '', note VARCHAR(1000) NOT NULL DEFAULT '', paid_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY tuition_record_id (tuition_record_id), KEY paid_at (paid_at))");
-  if(!paymentMethodColumn.length)await execute("ALTER TABLE tuition_records ADD COLUMN payment_method VARCHAR(32) NOT NULL DEFAULT 'cash'");
-  const tuition=await rows("SELECT COALESCE(tr.class_id,a.class_id) AS classId,c.name AS className,p.employeeName,p.paymentMethod,DATE_FORMAT(p.paidAt,'%Y-%m-%d') AS paidDate,DATE_FORMAT(p.paidAt,'%Y-%m') AS paidMonth,COUNT(*) AS receipts,SUM(p.amount) AS revenue FROM (SELECT tp.tuition_record_id,tp.amount,tp.payment_method AS paymentMethod,tp.paid_by_name AS employeeName,tp.paid_at AS paidAt FROM tuition_payments tp WHERE DATE_FORMAT(tp.paid_at,'%Y-%m')=? UNION ALL SELECT tr.id,tr.final_amount,tr.payment_method,tr.paid_by_name,tr.paid_at FROM tuition_records tr WHERE tr.status='paid' AND DATE_FORMAT(tr.paid_at,'%Y-%m')=? AND NOT EXISTS (SELECT 1 FROM tuition_payments tp WHERE tp.tuition_record_id=tr.id)) p JOIN tuition_records tr ON tr.id=p.tuition_record_id LEFT JOIN student_admissions a ON a.tuition_record_id=tr.id LEFT JOIN center_classes c ON c.id=COALESCE(tr.class_id,a.class_id) GROUP BY COALESCE(tr.class_id,a.class_id),c.name,p.employeeName,p.paymentMethod,DATE(p.paidAt) ORDER BY paidDate DESC,p.paymentMethod,c.name,p.employeeName",[month,month]);
-  const books=await row("SELECT COALESCE(SUM(s.quantity*s.unit_price),0) AS revenue,COALESCE(SUM(s.quantity*(s.unit_price-b.cost_price)),0) AS grossProfit FROM book_sales s JOIN center_books b ON b.id=s.book_id WHERE DATE_FORMAT(s.sold_at,'%Y-%m')=?",[month]);
-  return json({month,tuition,bookRevenue:books?.revenue??0,bookGrossProfit:books?.grossProfit??0});
+  if(!/^\d{4}-\d{2}$/.test(month))return fail("Tháng báo cáo không hợp lệ.");
+  await ensureRevenueSchema();
+  const hasAdmissions=await tableExists("student_admissions");
+  const hasPaymentMethod=await tableHasColumn("tuition_records","payment_method");
+  const paymentMethodExpr=hasPaymentMethod?"COALESCE(tr.payment_method,'cash')":"'cash'";
+  const paymentSubquery=tuitionPaymentSubquery(paymentMethodExpr);
+  const paymentValues=[month,month];
+  const classKey=hasAdmissions?"COALESCE(tr.class_id,a.class_id)":"tr.class_id";
+  const admissionJoin=hasAdmissions?"LEFT JOIN student_admissions a ON a.tuition_record_id=tr.id":"";
+  const paidDayExpr="DATE_FORMAT(p.paid_at,'%Y-%m-%d')";
+  const tuitionSql=`SELECT ${classKey} AS classId,MAX(c.name) AS className,p.paid_by_name AS employeeName,p.payment_method AS paymentMethod,${paidDayExpr} AS paidDate,COUNT(*) AS receipts,SUM(p.amount) AS revenue FROM ${paymentSubquery} p JOIN tuition_records tr ON tr.id=p.tuition_record_id ${admissionJoin} LEFT JOIN center_classes c ON c.id=${classKey} GROUP BY ${classKey},p.paid_by_name,p.payment_method,${paidDayExpr} ORDER BY ${paidDayExpr} DESC,p.payment_method,p.paid_by_name`;
+
+  let tuition: Array<Record<string, unknown>>;
+  try {
+    tuition=await rows(tuitionSql,paymentValues);
+  } catch {
+    const fallbackMethod=hasPaymentMethod?"COALESCE(tr.payment_method,'cash')":"'cash'";
+    const legacyPaidDay="DATE_FORMAT(tr.paid_at,'%Y-%m-%d')";
+    const legacyGroupPayment=hasPaymentMethod?`${fallbackMethod},`:"";
+    tuition=await rows(`SELECT ${classKey} AS classId,MAX(c.name) AS className,COALESCE(tr.paid_by_name,'') AS employeeName,${fallbackMethod} AS paymentMethod,${legacyPaidDay} AS paidDate,COUNT(*) AS receipts,SUM(tr.final_amount) AS revenue FROM tuition_records tr ${admissionJoin} LEFT JOIN center_classes c ON c.id=${classKey} WHERE tr.status='paid' AND DATE_FORMAT(tr.paid_at,'%Y-%m')=? GROUP BY ${classKey},COALESCE(tr.paid_by_name,''),${legacyGroupPayment}${legacyPaidDay} ORDER BY ${legacyPaidDay} DESC`,[month]);
+  }
+
+  let byReferrer: Array<Record<string, unknown>>=[];
+  if(hasAdmissions&&await tableHasColumn("student_admissions","referrer_employee_id")) {
+    try {
+      byReferrer=await rows(`SELECT COALESCE(a.referrer_employee_id,0) AS referrerEmployeeId,COALESCE(MAX(ref.full_name),'Chưa ghi người tiếp nhận') AS referrerName,COUNT(*) AS receipts,COUNT(DISTINCT tr.student_id) AS students,SUM(p.amount) AS revenue FROM ${paymentSubquery} p JOIN tuition_records tr ON tr.id=p.tuition_record_id LEFT JOIN student_admissions a ON a.tuition_record_id=tr.id LEFT JOIN employees ref ON ref.id=a.referrer_employee_id GROUP BY COALESCE(a.referrer_employee_id,0) ORDER BY SUM(p.amount) DESC`,paymentValues);
+    } catch {
+      byReferrer=await rows(`SELECT COALESCE(a.referrer_employee_id,0) AS referrerEmployeeId,COALESCE(MAX(ref.full_name),'Chưa ghi người tiếp nhận') AS referrerName,COUNT(*) AS receipts,COUNT(DISTINCT tr.student_id) AS students,SUM(tr.final_amount) AS revenue FROM tuition_records tr LEFT JOIN student_admissions a ON a.tuition_record_id=tr.id LEFT JOIN employees ref ON ref.id=a.referrer_employee_id WHERE tr.status='paid' AND DATE_FORMAT(tr.paid_at,'%Y-%m')=? GROUP BY COALESCE(a.referrer_employee_id,0) ORDER BY SUM(tr.final_amount) DESC`,[month]);
+    }
+  }
+
+  let books: { revenue: unknown; grossProfit: unknown } | null=null;
+  if(await tableExists("book_sales")&&await tableExists("center_books")) {
+    books=await row("SELECT COALESCE(SUM(s.quantity*s.unit_price),0) AS revenue,COALESCE(SUM(s.quantity*(s.unit_price-b.cost_price)),0) AS grossProfit FROM book_sales s JOIN center_books b ON b.id=s.book_id WHERE DATE_FORMAT(s.sold_at,'%Y-%m')=?",[month]);
+  }
+
+  return json({
+    month,
+    tuition: tuition.map(item => ({
+      classId: item.classId == null ? null : Number(item.classId),
+      className: item.className == null ? null : String(item.className),
+      employeeName: item.employeeName == null || item.employeeName === "" ? null : String(item.employeeName),
+      paymentMethod: String(item.paymentMethod ?? "cash"),
+      paidDate: String(item.paidDate ?? ""),
+      receipts: revenueAmount(item.receipts),
+      revenue: revenueAmount(item.revenue),
+    })),
+    byReferrer: byReferrer.map(item => ({
+      referrerEmployeeId: Number(item.referrerEmployeeId) || 0,
+      referrerName: String(item.referrerName ?? "Chưa ghi người tiếp nhận"),
+      receipts: revenueAmount(item.receipts),
+      students: revenueAmount(item.students),
+      revenue: revenueAmount(item.revenue),
+    })),
+    bookRevenue: revenueAmount(books?.revenue),
+    bookGrossProfit: revenueAmount(books?.grossProfit),
+  });
 }
 
 async function ensureWorkTypes() {

@@ -102,7 +102,7 @@ export default function ReceptionPanel({ onOpenTuition }: { onOpenTuition: () =>
     if (!classId) { setError("Chọn lớp học trước khi xếp lớp."); return; }
     setBusy(true); setError("");
     try {
-      await request("/api/admissions", { method: "PATCH", body: JSON.stringify({ id: row.id, action: "assign_class", classId }) });
+      await request("/api/admissions", { method: "PATCH", body: JSON.stringify({ id: row.id, action: "assign_class", classId, startSessionNumber: 1 }) });
       setMessage(`Đã xếp ${row.studentName} vào lớp.`); await reload();
     } catch (err) { setError(err instanceof Error ? err.message : "Không thể xếp lớp."); }
     finally { setBusy(false); }

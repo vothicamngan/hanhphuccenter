@@ -34,6 +34,7 @@ export async function updateSchema() {
       ["book_receipts", "receipt_code", "VARCHAR(64) NOT NULL DEFAULT ''"],
       ["office_supply_receipts", "receipt_code", "VARCHAR(64) NOT NULL DEFAULT ''"],
       ["center_role_permissions", "name", "VARCHAR(80) NOT NULL DEFAULT ''"],
+      ["student_enrollments", "start_session_number", "INT NOT NULL DEFAULT 1"],
     ];
     for (const [table, column, definition] of migrations) {
       const [found] = await connection.query("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=? LIMIT 1", [table, column]);
