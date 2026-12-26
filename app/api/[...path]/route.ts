@@ -462,6 +462,7 @@ function requiredPermission(resource:string,method:string,body:Body):PermissionK
   if(resource==="books")return method==="GET"?"books.view":(method==="POST"&&body.action==="sell")||(method==="PATCH"&&body.action==="update_sale")?"books.sell":method==="DELETE"?"books.manage":"books.manage";
   if(resource==="supplies")return method==="GET"?"supplies.view":body.action==="receive"?"supplies.receive":body.action==="issue"?"supplies.issue":"supplies.manage";
   if(resource==="reports/revenue")return "revenue.view";
+  if(resource==="reports/admissions")return "reception.view";
   if(resource==="work-assignments")return method==="GET"?"work_schedule.view":body.action==="create_type"?"work_types.manage":"work_schedule.manage";
   return null;
 }
@@ -1017,6 +1018,84 @@ function tuitionPaymentSubquery(paymentMethodExpr: string) {
   return `(SELECT tp.tuition_record_id,tp.amount,tp.payment_method,tp.paid_by_name,tp.paid_at FROM tuition_payments tp WHERE DATE_FORMAT(tp.paid_at,'%Y-%m')=? UNION ALL SELECT tr.id,tr.final_amount,${paymentMethodExpr},COALESCE(tr.paid_by_name,''),tr.paid_at FROM tuition_records tr WHERE tr.status='paid' AND DATE_FORMAT(tr.paid_at,'%Y-%m')=? AND NOT EXISTS (SELECT 1 FROM tuition_payments tpx WHERE tpx.tuition_record_id=tr.id))`;
 }
 
+async function admissionReport(access: CenterAccess, url: URL) {
+  if (!hasPermission(access, "reception.view")) return fail("Bạn không có quyền xem báo cáo tiếp nhận.", 403);
+  const today = dateInVietnam();
+  let from = url.searchParams.get("from") || `${today.slice(0, 7)}-01`;
+  let to = url.searchParams.get("to") || today;
+  if (!validDate(from) || !validDate(to)) return fail("Khoảng ngày không hợp lệ.");
+  if (from > to) return fail("Từ ngày không được sau đến ngày.");
+  await ensureRevenueSchema();
+  const raw = await rows<{
+    id: number;
+    receivedDate: string;
+    studentCode: string;
+    studentName: string;
+    courseName: string;
+    referrerName: string;
+    status: string;
+    paidAmount: unknown;
+    totalDue: unknown;
+  }>(`SELECT a.id,
+    DATE(a.created_at) AS receivedDate,
+    s.code AS studentCode,
+    s.full_name AS studentName,
+    co.name AS courseName,
+    COALESCE(ref.full_name,'Chưa ghi người tiếp nhận') AS referrerName,
+    a.status,
+    COALESCE((
+      SELECT SUM(p.amount)
+      FROM tuition_payments p
+      INNER JOIN tuition_records tr ON tr.id = p.tuition_record_id
+      WHERE tr.student_id = a.student_id AND tr.course_id = a.course_id
+        AND tr.id >= COALESCE((
+          SELECT MIN(tr2.id) FROM tuition_records tr2
+          WHERE tr2.student_id = a.student_id AND tr2.course_id = a.course_id
+            AND tr2.created_at >= DATE_SUB(a.created_at, INTERVAL 1 DAY)
+        ), 1)
+    ), 0) AS paidAmount,
+    COALESCE((
+      SELECT GREATEST(0, tr3.base_amount - tr3.discount_amount)
+      FROM tuition_records tr3
+      WHERE tr3.student_id = a.student_id AND tr3.course_id = a.course_id
+        AND tr3.created_at >= DATE_SUB(a.created_at, INTERVAL 1 DAY)
+      ORDER BY tr3.id ASC
+      LIMIT 1
+    ), co.tuition) AS totalDue
+  FROM student_admissions a
+  JOIN students s ON s.id = a.student_id
+  JOIN courses co ON co.id = a.course_id
+  LEFT JOIN employees ref ON ref.id = a.referrer_employee_id
+  WHERE DATE(a.created_at) BETWEEN ? AND ?
+  ORDER BY a.created_at DESC, a.id DESC`, [from, to]);
+  const admissions = raw.map(item => {
+    const paidAmount = revenueAmount(item.paidAmount);
+    const totalDue = revenueAmount(item.totalDue);
+    const remainingAmount = Math.max(0, totalDue - paidAmount);
+    return {
+      id: Number(item.id),
+      receivedDate: String(item.receivedDate ?? "").slice(0, 10),
+      studentCode: String(item.studentCode ?? ""),
+      studentName: String(item.studentName ?? ""),
+      courseName: String(item.courseName ?? ""),
+      referrerName: String(item.referrerName ?? "Chưa ghi người tiếp nhận"),
+      status: String(item.status ?? ""),
+      paidAmount,
+      totalDue,
+      remainingAmount,
+    };
+  });
+  const summary = admissions.reduce(
+    (acc, row) => ({
+      count: acc.count + 1,
+      paidAmount: acc.paidAmount + row.paidAmount,
+      remainingAmount: acc.remainingAmount + row.remainingAmount,
+    }),
+    { count: 0, paidAmount: 0, remainingAmount: 0 },
+  );
+  return json({ from, to, admissions, summary });
+}
+
 async function revenueReport(access: CenterAccess, url: URL) {
   if(!hasPermission(access,"revenue.view"))return fail("Bạn không có quyền xem báo cáo doanh thu.",403);
   const month=url.searchParams.get("month")||dateInVietnam().slice(0,7);
@@ -1178,6 +1257,7 @@ async function handle(request: Request) {
     if (resource === "books") return await booksApi(access,method,body,url);
     if (resource === "supplies") return await suppliesApi(access,method,body,url);
     if (resource === "reports/revenue" && method === "GET") return await revenueReport(access,url);
+    if (resource === "reports/admissions" && method === "GET") return await admissionReport(access,url);
     if (resource === "work-assignments") return await workAssignmentsApi(access,method,body,url);
     return fail("Không tìm thấy API hoặc phương thức không được hỗ trợ.", 404);
   } catch (error) {

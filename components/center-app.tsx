@@ -14,6 +14,7 @@ import { ClassProgramPanel } from "@/components/class-program-panel";
 import BooksPanel from "@/components/books-panel";
 import SuppliesPanel from "@/components/supplies-panel";
 import RevenuePanel from "@/components/revenue-panel";
+import AdmissionReportPanel from "@/components/admission-report-panel";
 import WorkSchedulePanel, { WorkTypesPanel } from "@/components/work-schedule-panel";
 import ClassRollPanel from "@/components/class-roll-panel";
 import { usePagedList } from "@/components/list-pager";
@@ -21,7 +22,7 @@ import { BRAND_NAME, BRAND_NAME_SHORT, BRAND_NAME_SUB } from "@/lib/brand";
 import { ClassStartSessionSelect, StudentClassEnrollmentFields } from "@/components/class-start-session-field";
 import { defaultRolePermissions, permissionGroups, roleNames, type PermissionKey } from "@/lib/permissions";
 
-type Screen = "Tổng quan"|"Chấm công"|"Nhân sự"|"Học viên"|"Lớp học"|"Khóa học"|"Người dùng"|"Phân quyền"|"Học phí"|"Tiếp nhận"|"Khung chương trình"|"Sĩ số"|"Danh mục sách"|"Nhập sách"|"Bán sách"|"Danh mục văn phòng phẩm"|"Nhập văn phòng phẩm"|"Xuất văn phòng phẩm"|"Doanh thu"|"Lịch làm việc"|"Loại công việc";
+type Screen = "Tổng quan"|"Chấm công"|"Nhân sự"|"Học viên"|"Lớp học"|"Khóa học"|"Người dùng"|"Phân quyền"|"Học phí"|"Tiếp nhận"|"Khung chương trình"|"Sĩ số"|"Danh mục sách"|"Nhập sách"|"Bán sách"|"Danh mục văn phòng phẩm"|"Nhập văn phòng phẩm"|"Xuất văn phòng phẩm"|"Doanh thu"|"Báo cáo tiếp nhận"|"Lịch làm việc"|"Loại công việc";
 type CenterRole = string;
 type RolePermission = { role:CenterRole; name:string; permissions:PermissionKey[] };
 type Employee = { id:number; code:string; fullName:string; phone:string; position:string; specialty:string; status:string };
@@ -56,10 +57,11 @@ const navItems: {label:Screen; icon:typeof LayoutDashboard; hint:string; group:N
   {label:"Nhập văn phòng phẩm",icon:Package,hint:"Nhập kho theo ngày",group:"Văn phòng phẩm"},
   {label:"Xuất văn phòng phẩm",icon:Package,hint:"Xuất dùng nội bộ",group:"Văn phòng phẩm"},
   {label:"Doanh thu",icon:ChartNoAxesCombined,hint:"Học phí, người tiếp nhận và bán sách",group:"Báo cáo"},
+  {label:"Báo cáo tiếp nhận",icon:ClipboardList,hint:"Hồ sơ theo ngày tiếp nhận và học phí",group:"Báo cáo"},
   {label:"Người dùng",icon:UserCog,hint:"Tài khoản đăng nhập",group:"Quản trị",adminOnly:true},
   {label:"Phân quyền",icon:Shield,hint:"Quyền theo từng vai trò",group:"Quản trị",adminOnly:true},
 ];
-const screenPermission:Record<Screen,PermissionKey> = {"Tổng quan":"dashboard.view","Tiếp nhận":"reception.view","Học viên":"students.view","Lớp học":"classes.view","Khóa học":"courses.view","Người dùng":"users.manage","Phân quyền":"users.manage","Học phí":"tuition.view","Khung chương trình":"program.view","Sĩ số":"program.view","Danh mục sách":"books.view","Nhập sách":"books.view","Bán sách":"books.view","Danh mục văn phòng phẩm":"supplies.view","Nhập văn phòng phẩm":"supplies.receive","Xuất văn phòng phẩm":"supplies.issue","Doanh thu":"revenue.view","Chấm công":"attendance.view","Nhân sự":"employees.view","Lịch làm việc":"work_schedule.view","Loại công việc":"work_types.manage"};
+const screenPermission:Record<Screen,PermissionKey> = {"Tổng quan":"dashboard.view","Tiếp nhận":"reception.view","Học viên":"students.view","Lớp học":"classes.view","Khóa học":"courses.view","Người dùng":"users.manage","Phân quyền":"users.manage","Học phí":"tuition.view","Khung chương trình":"program.view","Sĩ số":"program.view","Danh mục sách":"books.view","Nhập sách":"books.view","Bán sách":"books.view","Danh mục văn phòng phẩm":"supplies.view","Nhập văn phòng phẩm":"supplies.receive","Xuất văn phòng phẩm":"supplies.issue","Doanh thu":"revenue.view","Báo cáo tiếp nhận":"reception.view","Chấm công":"attendance.view","Nhân sự":"employees.view","Lịch làm việc":"work_schedule.view","Loại công việc":"work_types.manage"};
 
 const localToday = () => {
   const parts = new Intl.DateTimeFormat("en-CA", {timeZone:"Asia/Ho_Chi_Minh",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date());
@@ -312,6 +314,7 @@ export default function CenterApp({userName,userEmail,role,permissions,signOutHr
         {screen==="Nhập văn phòng phẩm"&&<SuppliesPanel mode="receive" canManage={permissions.includes("supplies.receive")}/>}
         {screen==="Xuất văn phòng phẩm"&&<SuppliesPanel mode="issue" canManage={permissions.includes("supplies.issue")}/>}
         {screen==="Doanh thu"&&<RevenuePanel/>}
+        {screen==="Báo cáo tiếp nhận"&&<AdmissionReportPanel/>}
       </div>
     </section>
     {formType&&<DataModal type={formType} editing={editing} employees={employees} classes={classes} courses={courses} onClose={closeForm} onSubmit={saveForm} busy={busy} error={error}/>}
