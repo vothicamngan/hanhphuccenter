@@ -7,7 +7,9 @@
     "dev": "next dev -p 5173",
     "build": "node --env-file-if-exists=.env.local scripts/init-mysql.mjs && next build",
     "start": "next start",
-    "db:init": "node --env-file=.env.local scripts/init-mysql.mjs"
+    "db:init": "node --env-file=.env.local scripts/init-mysql.mjs",
+    "db:seed-entrance-sample": "node --env-file-if-exists=.env.local scripts/seed-sample-entrance-exam.mjs",
+    "db:fix-entrance-audio": "node --env-file-if-exists=.env.local scripts/fix-entrance-audio-extensions.mjs"
   },
   "dependencies": {
     "jose": "6.2.12",

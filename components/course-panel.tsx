@@ -2,7 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { Check, Pencil, Plus, RefreshCw, X } from "lucide-react";
-import { CourseModal, type Course } from "@/components/tuition-panel";
+import { CourseModal, type Course, type EntranceExamOption } from "@/components/tuition-panel";
 import { usePagedList } from "@/components/list-pager";
 
 const formatMoney = (amount: number) => `${new Intl.NumberFormat("vi-VN").format(Number(amount) || 0)} ₫`;
@@ -23,13 +23,18 @@ export default function CoursePanel({canManage=true}:{canManage?:boolean}) {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [courseModal, setCourseModal] = useState<Course | "new" | null>(null);
+  const [entranceExams, setEntranceExams] = useState<EntranceExamOption[]>([]);
 
   const reload = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const data = await request<{ courses: Course[] }>("/api/courses");
-      setCourses(data.courses);
+      const [courseData, examData] = await Promise.all([
+        request<{ courses: Course[] }>("/api/courses"),
+        request<{ exams: EntranceExamOption[] }>("/api/entrance-exams").catch(() => ({ exams: [] as EntranceExamOption[] })),
+      ]);
+      setCourses(courseData.courses);
+      setEntranceExams(examData.exams.filter(exam => exam.id > 0));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Không thể tải danh sách khóa học.");
     } finally {
@@ -60,6 +65,7 @@ export default function CoursePanel({canManage=true}:{canManage?:boolean}) {
           id: editing ? courseModal.id : undefined,
           tuition: Number(data.tuition),
           durationMonths: Number(data.durationMonths),
+          entranceExamId: data.entranceExamId ? Number(data.entranceExamId) : 0,
           status: editing ? courseModal.status : "active",
         }),
       });
@@ -99,7 +105,7 @@ export default function CoursePanel({canManage=true}:{canManage?:boolean}) {
       </div>
       {courses.length ? <div className="overflow-x-auto"><table className="w-full min-w-[670px] text-left text-sm"><thead className="bg-[#fcfafb] text-[10px] font-bold tracking-[.08em] text-[#9b8790]"><tr><th className="px-5 py-3">KHÓA HỌC</th><th className="px-4 py-3">THỜI LƯỢNG</th><th className="px-4 py-3 text-right">HỌC PHÍ</th><th className="px-4 py-3">TRẠNG THÁI</th><th className="px-4 py-3 text-right">THAO TÁC</th></tr></thead><tbody>{coursePage.rows.map(course => <tr key={course.id} className="border-t border-[#f3edf0]"><td className="px-5 py-3.5"><span className="block font-semibold">{course.name}</span><span className="mt-0.5 block text-[11px] text-[#a18c95]">{course.category || "Chưa phân loại"}</span></td><td className="px-4 py-3.5 text-xs text-[#75646c]">{course.billingUnit==="session"?`${course.lessonCount||course.durationMonths} buổi`:`${course.durationMonths} tháng`}</td><td className="px-4 py-3.5 text-right font-bold text-[#871827]">{formatMoney(course.tuition)}</td><td className="px-4 py-3.5"><span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${course.status === "active" ? "bg-[#eaf5ee] text-[#3b7959]" : "bg-[#f2eef0] text-[#8b7b82]"}`}>{course.status === "active" ? "Đang mở" : "Tạm ngưng"}</span></td><td className="px-4 py-3.5 text-right"><button disabled={!canManage} onClick={() => setCourseModal(course)} aria-label={`Sửa ${course.name}`} className="rounded-lg px-2.5 py-1.5 text-xs font-semibold text-[#871827] hover:bg-[#f7e9eb]"><Pencil size={14}/></button><button disabled={!canManage} onClick={() => void toggleCourse(course)} className="ml-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-[#84737b] hover:bg-[#f6f2f4]">{course.status === "active" ? "Tạm ngưng" : "Mở lại"}</button></td></tr>)}</tbody></table></div> : <div className="grid min-h-40 place-items-center p-6 text-center text-sm text-[#887780]">{loading ? "Đang tải khóa học…" : "Chưa có khóa học. Thêm khóa học để bắt đầu."}</div>}{coursePage.pager}
     </section>
-    {canManage&&courseModal && <CourseModal course={courseModal === "new" ? null : courseModal} busy={busy} onClose={() => setCourseModal(null)} onSubmit={saveCourse}/>}
+    {canManage&&courseModal && <CourseModal course={courseModal === "new" ? null : courseModal} entranceExams={entranceExams} busy={busy} onClose={() => setCourseModal(null)} onSubmit={saveCourse}/>}
     {message && <div role="status" className="fixed bottom-5 right-5 z-[70] flex max-w-sm items-center gap-2 rounded-xl bg-[#2d5444] px-4 py-3 text-sm font-medium text-white shadow-xl"><span className="grid size-6 place-items-center rounded-full bg-white/15"><Check size={14}/></span>{message}</div>}
   </div>;
 }

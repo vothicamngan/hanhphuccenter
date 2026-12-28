@@ -45,3 +45,7 @@ next-env.d.ts
 /.codex/
 /outputs/
 /work/
+
+# Uploaded entrance test media (keep folder via .gitkeep)
+/public/uploads/entrance-tests/**
+!/public/uploads/entrance-tests/.gitkeep

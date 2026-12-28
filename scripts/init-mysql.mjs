@@ -35,7 +35,24 @@ export async function updateSchema() {
       ["office_supply_receipts", "receipt_code", "VARCHAR(64) NOT NULL DEFAULT ''"],
       ["center_role_permissions", "name", "VARCHAR(80) NOT NULL DEFAULT ''"],
       ["student_enrollments", "start_session_number", "INT NOT NULL DEFAULT 1"],
+      ["courses", "entrance_exam_id", "BIGINT UNSIGNED NULL"],
     ];
+    const [examTable] = await connection.query(
+      "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='entrance_exams' LIMIT 1",
+    );
+    if (examTable.length > 0) {
+      const [hasSeconds] = await connection.query(
+        "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='entrance_exams' AND COLUMN_NAME='speaking_seconds' LIMIT 1",
+      );
+      const [hasMinutes] = await connection.query(
+        "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='entrance_exams' AND COLUMN_NAME='speaking_minutes' LIMIT 1",
+      );
+      if (hasSeconds.length > 0 && hasMinutes.length === 0) {
+        await connection.query("ALTER TABLE entrance_exams ADD COLUMN speaking_minutes INT NOT NULL DEFAULT 2");
+        await connection.query("UPDATE entrance_exams SET speaking_minutes = GREATEST(1, CEIL(speaking_seconds / 60))");
+        await connection.query("ALTER TABLE entrance_exams DROP COLUMN speaking_seconds");
+      }
+    }
     for (const [table, column, definition] of migrations) {
       const [found] = await connection.query("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=? LIMIT 1", [table, column]);
       if (found.length === 0) await connection.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);

@@ -10,7 +10,7 @@ export default async function HomePage() {
   try { getGoogleConfig(); } catch { configured = false; }
   const { access, error } = await getCenterAccess();
 
-  if (access) return <CenterApp userName={access.user.displayName} userEmail={access.user.email} role={access.role} permissions={access.permissions} signOutHref="/api/auth/logout" />;
+  if (access) return <CenterApp userName={access.user.displayName} userEmail={access.user.email} role={access.role} permissions={access.permissions} employeeId={access.employeeId} signOutHref="/api/auth/logout" />;
 
   return <main className="grid min-h-screen place-items-center bg-[#f8f5f6] p-6">
     <section className="w-full max-w-md rounded-3xl border border-[#eee3e8] bg-white p-8 text-center shadow-xl sm:p-10">

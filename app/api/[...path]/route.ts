@@ -3,6 +3,7 @@ import { execute, row, rows, transaction } from "@/db";
 import { accessFor, dateInVietnam, isAccessResponse, nextCode, text, validDate, type CenterAccess, type CenterRole } from "@/lib/center-api";
 import { defaultRolePermissions, normalizePermissions, permissionGroups, roleNames, type PermissionKey } from "@/lib/permissions";
 import { isVietnameseHoliday } from "@/lib/vietnamese-holidays";
+import { ensureEntranceTestSchema, gradeStructuredAnswer, inferMediaExtension, loadExamBundle, saveBase64Media, type QuestionType } from "@/lib/entrance-test";
 
 type Body = Record<string, unknown>;
 const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -112,12 +113,27 @@ async function restoreTuitionRollback(connection: Awaited<ReturnType<import("mys
   await connection.execute("UPDATE tuition_records SET status='unpaid',paid_at=NULL,paid_by=NULL,paid_by_name=NULL WHERE id=?", [id]);
 }
 
+async function attachActiveEnrollments<T extends { id: number }>(students: T[]) {
+  if (!students.length) return students.map(student => ({ ...student, activeEnrollments: [] as Array<{ classId: number; className: string; classCode: string; startSessionNumber: number }> }));
+  const enrollmentRows = await rows<{ studentId: number; classId: number; className: string; classCode: string; startSessionNumber: number }>(
+    `SELECT se.student_id AS studentId,se.class_id AS classId,c.name AS className,c.code AS classCode,COALESCE(se.start_session_number,1) AS startSessionNumber FROM student_enrollments se JOIN center_classes c ON c.id=se.class_id WHERE se.status='active' AND se.student_id IN (${students.map(() => "?").join(",")}) ORDER BY c.name`,
+    students.map(student => student.id),
+  );
+  const map = new Map<number, Array<{ classId: number; className: string; classCode: string; startSessionNumber: number }>>();
+  for (const item of enrollmentRows) {
+    const studentId = Number(item.studentId);
+    const next = { classId: Number(item.classId), className: String(item.className), classCode: String(item.classCode), startSessionNumber: Number(item.startSessionNumber) || 1 };
+    map.set(studentId, [...(map.get(studentId) ?? []), next]);
+  }
+  return students.map(student => ({ ...student, activeEnrollments: map.get(Number(student.id)) ?? [] }));
+}
+
 async function studentsApi(access: CenterAccess, method: string, body: Body) {
   if (method === "GET") {
     const result = access.role === "teacher"
       ? await rows("SELECT s.id,s.code,s.full_name AS fullName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,s.status,s.note,GROUP_CONCAT(c.name SEPARATOR ', ') AS classNames,MAX(c.id) AS classId,COALESCE(MAX(se.start_session_number),1) AS startSessionNumber FROM students s JOIN student_enrollments se ON se.student_id=s.id AND se.status='active' JOIN center_classes c ON c.id=se.class_id WHERE c.teacher_id=? GROUP BY s.id ORDER BY s.full_name", [access.employeeId])
       : await rows("SELECT s.id,s.code,s.full_name AS fullName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,s.status,s.note,GROUP_CONCAT(c.name SEPARATOR ', ') AS classNames,MAX(c.id) AS classId,COALESCE(MAX(se.start_session_number),1) AS startSessionNumber FROM students s LEFT JOIN student_enrollments se ON se.student_id=s.id AND se.status='active' LEFT JOIN center_classes c ON c.id=se.class_id GROUP BY s.id ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END,s.full_name");
-    return json({ students: result });
+    return json({ students: await attachActiveEnrollments(result as Array<{ id: number }>) });
   }
   if (!hasPermission(access,"students.manage")) return fail("Bạn không có quyền sửa hồ sơ học viên.", 403);
   if (method === "DELETE") {
@@ -147,12 +163,28 @@ async function studentsApi(access: CenterAccess, method: string, body: Body) {
   }
   if (method === "PATCH") {
     const id = num(body.id);
-    if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu mã hoặc họ tên học viên.");
+    if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu mã học viên.");
+    if (body.action === "complete_enrollment") {
+      const classId = num(body.classId);
+      if (!Number.isSafeInteger(classId) || classId < 1) return fail("Vui lòng chọn lớp cần kết thúc.");
+      const updated = await execute("UPDATE student_enrollments SET status='completed' WHERE student_id=? AND class_id=? AND status='active'", [id, classId]);
+      if (!updated.affectedRows) return fail("Học viên không còn đang học lớp này.", 404);
+      return json({ ok: true });
+    }
+    if (body.action === "add_enrollment") {
+      const classId = num(body.classId);
+      if (!Number.isSafeInteger(classId) || classId < 1) return fail("Vui lòng chọn lớp học.");
+      if (!await row("SELECT id FROM students WHERE id=? LIMIT 1", [id])) return fail("Không tìm thấy học viên.", 404);
+      await enrollStudent(classId, id, body.startSessionNumber);
+      return json({ ok: true });
+    }
+    if (!name) return fail("Vui lòng nhập họ tên học viên.");
     await transaction(async (connection) => {
       await connection.execute("UPDATE students SET full_name=?,phone=?,guardian_name=?,guardian_phone=?,status=?,note=? WHERE id=?", [name,text(body.phone),text(body.guardianName),text(body.guardianPhone),body.status === "inactive" ? "inactive" : "active",text(body.note),id]);
       if (body.classId !== undefined) {
-        await connection.execute("UPDATE student_enrollments SET status='completed' WHERE student_id=? AND status='active'", [id]);
         const classId = num(body.classId);
+        const addOnly = body.enrollmentAction === "add";
+        if (!addOnly) await connection.execute("UPDATE student_enrollments SET status='completed' WHERE student_id=? AND status='active'", [id]);
         if (classId > 0) {
           const start = await normalizeStartSessionNumber(classId, body.startSessionNumber);
           await connection.execute("INSERT INTO student_enrollments (student_id,class_id,status,start_session_number) VALUES (?,?, 'active',?) ON DUPLICATE KEY UPDATE status='active',start_session_number=VALUES(start_session_number)", [id, classId, start]);
@@ -184,17 +216,23 @@ async function employeesApi(access: CenterAccess, method: string, body: Body) {
 }
 
 async function coursesApi(access: CenterAccess, method: string, body: Body) {
-  if (method === "GET") return json({ courses: await rows("SELECT id,name,category,duration_months AS durationMonths,billing_unit AS billingUnit,lesson_count AS lessonCount,tuition,status FROM courses ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,name") });
+  if (method === "GET") {
+    await ensureEntranceTestSchema();
+    return json({ courses: await rows("SELECT id,name,category,duration_months AS durationMonths,billing_unit AS billingUnit,lesson_count AS lessonCount,tuition,status,entrance_exam_id AS entranceExamId FROM courses ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,name") });
+  }
   if (!hasPermission(access,"courses.manage")) return fail("Bạn không có quyền sửa khóa học.", 403);
+  await ensureEntranceTestSchema();
   const id = num(body.id), name = text(body.name), duration = num(body.durationMonths), lessonCount=num(body.lessonCount??0), tuition = num(body.tuition), billingUnit=body.billingUnit==="session"?"session":"month";
   if (!name || !Number.isSafeInteger(duration) || duration < 1 || !Number.isSafeInteger(tuition) || tuition < 0) return fail("Vui lòng nhập tên khóa học, học phí hợp lệ và thời lượng từ 1 tháng.");
   if (method === "POST") {
-    const result = await execute("INSERT INTO courses (name,category,duration_months,billing_unit,lesson_count,tuition,status) VALUES (?,?,?,?,?,?,'active')", [name,text(body.category,"Tin học"),duration,billingUnit,lessonCount,tuition]);
+    const entranceExamId = num(body.entranceExamId);
+    const result = await execute("INSERT INTO courses (name,category,duration_months,billing_unit,lesson_count,tuition,status,entrance_exam_id) VALUES (?,?,?,?,?,?,'active',?)", [name,text(body.category,"Tin học"),duration,billingUnit,lessonCount,tuition,entranceExamId > 0 ? entranceExamId : null]);
     return json({ id: result.insertId }, 201);
   }
   if (method === "PATCH") {
     if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu thông tin khóa học.");
-    await execute("UPDATE courses SET name=?,category=?,duration_months=?,billing_unit=?,lesson_count=?,tuition=?,status=? WHERE id=?", [name,text(body.category,"Tin học"),duration,billingUnit,lessonCount,tuition,body.status === "inactive" ? "inactive" : "active",id]);
+    const entranceExamId = num(body.entranceExamId);
+    await execute("UPDATE courses SET name=?,category=?,duration_months=?,billing_unit=?,lesson_count=?,tuition=?,status=?,entrance_exam_id=? WHERE id=?", [name,text(body.category,"Tin học"),duration,billingUnit,lessonCount,tuition,body.status === "inactive" ? "inactive" : "active",entranceExamId > 0 ? entranceExamId : null,id]);
     return json({ ok: true });
   }
   return fail("Phương thức không được hỗ trợ.", 405);
@@ -456,13 +494,18 @@ function requiredPermission(resource:string,method:string,body:Body):PermissionK
   if(resource==="attendance/report")return "attendance.report";
   if(resource==="attendance")return method==="GET"?"attendance.view":body.action==="approve"?"attendance.view":"attendance.manage";
   if(resource==="tuition")return method==="GET"?"tuition.view":"tuition.manage";
-  if(resource==="admissions")return method==="GET"?"reception.view":"reception.manage";
+  if (resource === "admissions") {
+    if (method === "GET" || (method === "PATCH" && body.action === "assign_class")) return null;
+    return "reception.manage";
+  }
   if(resource==="class-program")return method==="GET"?"program.view":"program.manage";
   if(resource==="class-roll")return method==="GET"?"program.view":"program.manage";
   if(resource==="books")return method==="GET"?"books.view":(method==="POST"&&body.action==="sell")||(method==="PATCH"&&body.action==="update_sale")?"books.sell":method==="DELETE"?"books.manage":"books.manage";
   if(resource==="supplies")return method==="GET"?"supplies.view":body.action==="receive"?"supplies.receive":body.action==="issue"?"supplies.issue":"supplies.manage";
   if(resource==="reports/revenue")return "revenue.view";
   if(resource==="reports/admissions")return "reception.view";
+  if(resource==="entrance-exams")return method==="GET"?"entrance_exam.view":"entrance_exam.manage";
+  if(resource==="entrance-tests")return method==="GET"?"entrance_test.view":"entrance_test.manage";
   if(resource==="work-assignments")return method==="GET"?"work_schedule.view":body.action==="create_type"?"work_types.manage":"work_schedule.manage";
   return null;
 }
@@ -626,8 +669,21 @@ async function tuitionApi(access: CenterAccess, method: string, body: Body) {
   return fail("Phương thức không được hỗ trợ.", 405);
 }
 
+function canViewAdmissions(access: CenterAccess) {
+  return hasPermission(access, "reception.view") || hasPermission(access, "waiting_test.view") || hasPermission(access, "class_placement.view");
+}
+function canAssignClass(access: CenterAccess) {
+  return hasPermission(access, "reception.manage") || hasPermission(access, "class_placement.manage");
+}
+
 async function admissionsApi(access: CenterAccess, method: string, body: Body) {
-  if (!hasPermission(access,method==="GET"?"reception.view":"reception.manage")) return fail("Bạn không có quyền quản lý tiếp nhận.", 403);
+  if (method === "GET") {
+    if (!canViewAdmissions(access)) return fail("Bạn không có quyền xem hồ sơ tiếp nhận hoặc danh sách chờ xếp lớp.", 403);
+  } else if (body.action === "assign_class") {
+    if (!canAssignClass(access)) return fail("Bạn không có quyền xếp lớp.", 403);
+  } else if (!hasPermission(access, "reception.manage")) {
+    return fail("Bạn không có quyền quản lý tiếp nhận.", 403);
+  }
   if (method === "GET") return json({ admissions: await rows("SELECT a.id,a.student_id AS studentId,s.code AS studentCode,s.full_name AS studentName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,a.course_id AS courseId,co.name AS courseName,co.tuition,a.referrer_employee_id AS referrerEmployeeId,ref.full_name AS referrerName,a.commission_percent AS commissionPercent,a.status,a.tuition_record_id AS tuitionRecordId,tr.status AS tuitionStatus,tr.final_amount AS finalAmount,a.class_id AS classId,cl.name AS className,a.created_at AS createdAt,a.tested_at AS testedAt,a.assigned_at AS assignedAt FROM student_admissions a JOIN students s ON s.id=a.student_id JOIN courses co ON co.id=a.course_id LEFT JOIN employees ref ON ref.id=a.referrer_employee_id LEFT JOIN tuition_records tr ON tr.id=a.tuition_record_id LEFT JOIN center_classes cl ON cl.id=a.class_id ORDER BY a.id DESC") });
   if (method === "POST") {
     const fullName = text(body.fullName), courseId = num(body.courseId);
@@ -660,8 +716,12 @@ async function admissionsApi(access: CenterAccess, method: string, body: Body) {
       const admission = await row("SELECT a.student_id AS studentId,a.status,tr.status AS tuitionStatus,co.name AS courseName FROM student_admissions a JOIN courses co ON co.id=a.course_id LEFT JOIN tuition_records tr ON tr.id=a.tuition_record_id WHERE a.id=? LIMIT 1", [id]);
       if (!admission) return fail("Không tìm thấy hồ sơ tiếp nhận.", 404);
       if (admission.status !== "waiting_class" || admission.tuitionStatus !== "paid") return fail("Chỉ xếp lớp sau khi đã thu học phí.", 409);
-      const classroom = await row("SELECT id,capacity,(SELECT COUNT(*) FROM student_enrollments se WHERE se.class_id=center_classes.id AND se.status='active') AS studentCount FROM center_classes WHERE id=? AND status='active' AND LOWER(TRIM(course_name))=LOWER(TRIM(?)) LIMIT 1", [classId,admission.courseName]);
+      const classroom = await row<{ id: number; teacherId: number | null; capacity: number; studentCount: number }>(
+        "SELECT id,teacher_id AS teacherId,capacity,(SELECT COUNT(*) FROM student_enrollments se WHERE se.class_id=center_classes.id AND se.status='active') AS studentCount FROM center_classes WHERE id=? AND status='active' AND LOWER(TRIM(course_name))=LOWER(TRIM(?)) LIMIT 1",
+        [classId, admission.courseName],
+      );
       if (!classroom) return fail("Lớp không khớp khóa học hoặc đang tạm ngưng.");
+      if (access.role === "teacher" && Number(classroom.teacherId) !== access.employeeId) return fail("Giáo viên chỉ xếp học viên vào lớp mình phụ trách.", 403);
       if (num(classroom.studentCount) >= num(classroom.capacity)) return fail("Lớp đã đủ sĩ số.", 409);
       const startSessionNumber = await normalizeStartSessionNumber(classId, body.startSessionNumber);
       await transaction(async (connection) => {
@@ -1158,6 +1218,293 @@ async function revenueReport(access: CenterAccess, url: URL) {
   });
 }
 
+async function entranceExamsApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  await ensureEntranceTestSchema();
+  const canManage = hasPermission(access, "entrance_exam.manage");
+  const canView = hasPermission(access, "entrance_exam.view") || canManage;
+  if (!canView) return fail("Bạn không có quyền xem đề test đầu vào.", 403);
+  const examId = num(url.searchParams.get("examId") || body.examId);
+  if (method === "GET") {
+    if (examId > 0) {
+      const bundle = await loadExamBundle(examId, canManage);
+      if (!bundle) return fail("Không tìm thấy đề thi.", 404);
+      return json({ exam: bundle });
+    }
+    const list = await rows("SELECT e.id,e.code,e.title,e.status,e.listening_minutes AS listeningMinutes,e.reading_minutes AS readingMinutes,e.speaking_minutes AS speakingMinutes,(SELECT COUNT(*) FROM entrance_exam_parts p WHERE p.exam_id=e.id) AS partCount,(SELECT COUNT(*) FROM entrance_exam_questions q JOIN entrance_exam_parts p ON p.id=q.part_id WHERE p.exam_id=e.id) AS questionCount,(SELECT COUNT(*) FROM courses c WHERE c.entrance_exam_id=e.id) AS linkedCourseCount FROM entrance_exams e ORDER BY e.id DESC");
+    return json({ exams: list });
+  }
+  if (!canManage) return fail("Bạn không có quyền sửa đề test đầu vào.", 403);
+  if (method === "DELETE") {
+    const id = num(body.id);
+    if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu mã đề thi.");
+    await transaction(async connection => {
+      const parts = await rows<{ id: number }>("SELECT id FROM entrance_exam_parts WHERE exam_id=?", [id]);
+      const partIds = parts.map(part => part.id);
+      if (partIds.length) await connection.execute(`DELETE FROM entrance_exam_questions WHERE part_id IN (${partIds.map(() => "?").join(",")})`, partIds);
+      await connection.execute("DELETE FROM entrance_exam_parts WHERE exam_id=?", [id]);
+      await connection.execute("UPDATE courses SET entrance_exam_id=NULL WHERE entrance_exam_id=?", [id]);
+      await connection.execute("DELETE FROM entrance_exams WHERE id=?", [id]);
+    });
+    return json({ ok: true });
+  }
+  if (method === "POST" && body.action === "upload_part_audio") {
+    const partId = num(body.partId);
+    const base64 = String(body.audioData ?? "");
+    if (!Number.isSafeInteger(partId) || partId < 1 || !base64) return fail("Thiếu phần thi hoặc file audio.");
+    const ext = inferMediaExtension(base64, "webm", text(body.originalName));
+    const filename = `part-${partId}-${Date.now()}.${ext}`;
+    const audioPath = await saveBase64Media("audio", filename, base64);
+    await execute("UPDATE entrance_exam_parts SET audio_path=? WHERE id=?", [audioPath, partId]);
+    return json({ ok: true, audioPath });
+  }
+  if (method === "POST" && (body.action === "add_part_bundle" || body.action === "add_listening_part")) {
+    const parentExamId = num(body.examId || examId);
+    const skill = body.action === "add_listening_part" ? "listening" : String(body.skill || "reading");
+    const base64 = String(body.audioData ?? "");
+    const rawQuestions = Array.isArray(body.questions) ? body.questions : [];
+    if (!Number.isSafeInteger(parentExamId) || parentExamId < 1) return fail("Thiếu đề thi.");
+    if (!["listening", "reading", "writing", "speaking"].includes(skill)) return fail("Kỹ năng phần thi không hợp lệ.");
+    if (skill === "listening" && !base64) return fail("Phần nghe cần một file audio cho tất cả câu hỏi.");
+    if (!rawQuestions.length) return fail("Thêm ít nhất một câu hỏi trong phần.");
+    const questions = rawQuestions
+      .map((item, index) => {
+        const row = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
+        const questionType = ["mcq", "matching", "fill", "writing", "speaking"].includes(String(row.questionType)) ? String(row.questionType) : "mcq";
+        const options = Array.isArray(row.options) ? row.options : [];
+        const prompt = text(row.prompt);
+        const clozeChoice = questionType === "fill" && options.length > 0;
+        if (!prompt && !clozeChoice) return null;
+        return {
+          questionNumber: num(row.questionNumber) || index + 1,
+          questionType,
+          prompt,
+          points: num(row.points) || 1,
+          options,
+          correctAnswer: text(row.correctAnswer),
+          minWords: num(row.minWords) || 0,
+          maxWords: num(row.maxWords) || 0,
+          maxRecordSeconds: num(row.maxRecordSeconds) || 120,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+    if (!questions.length) return fail("Thêm câu có nội dung, hoặc điền từ kèm lựa chọn A/B/C.");
+    const partId = await transaction(async connection => {
+      const sharedOptions = JSON.stringify(body.sharedOptions ?? []);
+      const [partResult] = await connection.execute(
+        "INSERT INTO entrance_exam_parts (exam_id,skill,part_number,title,instructions,stimulus,shared_options,sort_order) VALUES (?,?,?,?,?,?,?,?)",
+        [parentExamId,skill,num(body.partNumber) || 1,text(body.title),text(body.instructions),text(body.stimulus),sharedOptions,num(body.sortOrder) || 0],
+      );
+      const newPartId = Number((partResult as { insertId: number }).insertId);
+      if (skill === "listening" && base64) {
+        const ext = inferMediaExtension(base64, "webm", text(body.audioFileName));
+        const audioPath = await saveBase64Media("audio", `part-${newPartId}-${Date.now()}.${ext}`, base64);
+        await connection.execute("UPDATE entrance_exam_parts SET audio_path=? WHERE id=?", [audioPath,newPartId]);
+      }
+      for (const question of questions) {
+        await connection.execute(
+          "INSERT INTO entrance_exam_questions (part_id,question_number,question_type,prompt,points,options_json,correct_answer,min_words,max_words,max_record_seconds,sort_order) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+          [newPartId,question.questionNumber,question.questionType,question.prompt,question.points,JSON.stringify(question.options),question.correctAnswer,question.minWords,question.maxWords,question.maxRecordSeconds,question.questionNumber],
+        );
+      }
+      return newPartId;
+    });
+    return json({ partId, questionCount: questions.length }, 201);
+  }
+  if (method === "POST" && body.action === "add_part") {
+    return fail("Dùng form «Thêm phần thi» để tạo part kèm nhiều câu hỏi (action add_part_bundle).", 400);
+  }
+  if (method === "POST" && body.action === "add_question") {
+    const partId = num(body.partId);
+    if (!Number.isSafeInteger(partId) || partId < 1) return fail("Thiếu phần thi.");
+    const questionType = ["mcq", "matching", "fill", "writing", "speaking"].includes(String(body.questionType)) ? String(body.questionType) : "mcq";
+    const result = await execute("INSERT INTO entrance_exam_questions (part_id,question_number,question_type,prompt,points,options_json,correct_answer,min_words,max_words,max_record_seconds,sort_order) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [partId,num(body.questionNumber) || 1,questionType,text(body.prompt),num(body.points) || 1,JSON.stringify(body.options ?? []),text(body.correctAnswer),num(body.minWords) || 0,num(body.maxWords) || 0,num(body.maxRecordSeconds) || 120,num(body.sortOrder) || 0]);
+    return json({ id: result.insertId }, 201);
+  }
+  if (method === "POST") {
+    const title = text(body.title);
+    if (!title) return fail("Vui lòng nhập tên đề thi.");
+    const code = text(body.code) || `DE-${Date.now().toString(36).toUpperCase()}`;
+    const result = await execute("INSERT INTO entrance_exams (code,title,course_id,status,listening_minutes,reading_minutes,speaking_minutes,note) VALUES (?,?,NULL,?,?,?,?,?)", [code,title,body.status === "inactive" ? "inactive" : "active",num(body.listeningMinutes) || 30,num(body.readingMinutes) || 35,num(body.speakingMinutes) || num(body.speakingSeconds) || 2,text(body.note)]);
+    return json({ id: result.insertId, code }, 201);
+  }
+  if (method === "PATCH") {
+    if (body.action === "update_exam") {
+      const id = num(body.id);
+      if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu mã đề thi.");
+      await execute("UPDATE entrance_exams SET title=?,status=?,listening_minutes=?,reading_minutes=?,speaking_minutes=?,note=? WHERE id=?", [text(body.title),body.status === "inactive" ? "inactive" : "active",num(body.listeningMinutes) || 30,num(body.readingMinutes) || 35,num(body.speakingMinutes) || num(body.speakingSeconds) || 2,text(body.note),id]);
+      return json({ ok: true });
+    }
+    if (body.action === "update_part") {
+      const id = num(body.id);
+      if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu phần thi.");
+      await execute("UPDATE entrance_exam_parts SET skill=?,part_number=?,title=?,instructions=?,stimulus=?,shared_options=?,sort_order=? WHERE id=?", [String(body.skill || "reading"),num(body.partNumber) || 1,text(body.title),text(body.instructions),text(body.stimulus),JSON.stringify(body.sharedOptions ?? []),num(body.sortOrder) || 0,id]);
+      return json({ ok: true });
+    }
+    if (body.action === "update_question") {
+      const id = num(body.id);
+      if (!Number.isSafeInteger(id) || id < 1) return fail("Thiếu câu hỏi.");
+      const questionType = ["mcq", "matching", "fill", "writing", "speaking"].includes(String(body.questionType)) ? String(body.questionType) : "mcq";
+      await execute("UPDATE entrance_exam_questions SET question_number=?,question_type=?,prompt=?,points=?,options_json=?,correct_answer=?,min_words=?,max_words=?,max_record_seconds=?,sort_order=? WHERE id=?", [num(body.questionNumber) || 1,questionType,text(body.prompt),num(body.points) || 1,JSON.stringify(body.options ?? []),text(body.correctAnswer),num(body.minWords) || 0,num(body.maxWords) || 0,num(body.maxRecordSeconds) || 120,num(body.sortOrder) || 0,id]);
+      return json({ ok: true });
+    }
+    return fail("Thao tác không hợp lệ.", 400);
+  }
+  return fail("Phương thức không được hỗ trợ.", 405);
+}
+
+async function resolveAdmissionExamId(courseId: number, pickedExamId: number) {
+  const examLink = await row<{ examId: number }>("SELECT entrance_exam_id AS examId FROM courses WHERE id=? LIMIT 1", [courseId]);
+  let examId = Number(examLink?.examId) || 0;
+  if (!examId && pickedExamId > 0) examId = pickedExamId;
+  return examId;
+}
+
+async function entranceTestsApi(access: CenterAccess, method: string, body: Body, url: URL) {
+  await ensureEntranceTestSchema();
+  const admissionId = num(url.searchParams.get("admissionId") || body.admissionId);
+  const attemptId = num(url.searchParams.get("attemptId") || body.attemptId);
+  const includeAnswers = hasPermission(access, "entrance_test.manage") && url.searchParams.get("review") === "1";
+  if (method === "GET") {
+    if (!hasPermission(access, "entrance_test.view") && !hasPermission(access, "entrance_test.manage")) return fail("Bạn không có quyền xem bài test.", 403);
+    let attempt = attemptId > 0
+      ? await row("SELECT id,admission_id AS admissionId,exam_id AS examId,student_id AS studentId,status,auto_score AS autoScore,manual_score AS manualScore,max_auto_score AS maxAutoScore,started_at AS startedAt,submitted_at AS submittedAt,review_note AS reviewNote FROM entrance_test_attempts WHERE id=? LIMIT 1", [attemptId])
+      : admissionId > 0
+        ? await row("SELECT id,admission_id AS admissionId,exam_id AS examId,student_id AS studentId,status,auto_score AS autoScore,manual_score AS manualScore,max_auto_score AS maxAutoScore,started_at AS startedAt,submitted_at AS submittedAt,review_note AS reviewNote FROM entrance_test_attempts WHERE admission_id=? LIMIT 1", [admissionId])
+        : null;
+    if (!attempt && admissionId > 0) {
+      const admission = await row<{ courseId: number; courseName: string }>(
+        "SELECT a.course_id AS courseId,co.name AS courseName FROM student_admissions a JOIN courses co ON co.id=a.course_id WHERE a.id=? LIMIT 1",
+        [admissionId],
+      );
+      const examLink = admission ? await row<{ examId: number }>("SELECT COALESCE(c.entrance_exam_id,0) AS examId FROM courses c WHERE c.id=? LIMIT 1", [admission.courseId]) : null;
+      const previewExamId = num(url.searchParams.get("examId")) || Number(examLink?.examId) || 0;
+      const canOperate = hasPermission(access, "entrance_test.manage");
+      const examList = canOperate
+        ? await rows<{ id: number; title: string; code: string }>("SELECT id,title,code FROM entrance_exams WHERE status='active' ORDER BY id DESC")
+        : [];
+      return json({
+        attempt: null,
+        exam: previewExamId > 0 ? await loadExamBundle(previewExamId, includeAnswers) : null,
+        courseId: admission?.courseId ?? 0,
+        courseName: admission?.courseName ?? "",
+        courseExamId: Number(examLink?.examId) || 0,
+        examOptions: examList,
+      });
+    }
+    if (!attempt) return fail("Không tìm thấy bài làm.", 404);
+    const exam = await loadExamBundle(Number(attempt.examId), includeAnswers);
+    const answers = await rows("SELECT question_id AS questionId,answer_key AS answerKey,answer_text AS answerText,audio_path AS audioPath,is_correct AS isCorrect,points_awarded AS pointsAwarded FROM entrance_test_answers WHERE attempt_id=?", [attempt.id]);
+    return json({ attempt, exam, answers });
+  }
+  if (!hasPermission(access, "entrance_test.manage")) return fail("Bạn không có quyền vận hành bài test đầu vào.", 403);
+  if (method === "POST" && body.action === "start") {
+    if (!Number.isSafeInteger(admissionId) || admissionId < 1) return fail("Thiếu hồ sơ tiếp nhận.");
+    const admission = await row<{ studentId: number; courseId: number; status: string }>("SELECT student_id AS studentId,course_id AS courseId,status FROM student_admissions WHERE id=? LIMIT 1", [admissionId]);
+    if (!admission) return fail("Không tìm thấy hồ sơ tiếp nhận.", 404);
+    if (admission.status !== "waiting_test") return fail("Hồ sơ không còn ở bước test đầu vào.", 409);
+    const examId = await resolveAdmissionExamId(admission.courseId, num(body.examId));
+    if (!examId) return fail("Chọn đề test (khóa học chưa gắn đề mặc định).", 409);
+    const examExists = await row("SELECT id FROM entrance_exams WHERE id=? LIMIT 1", [examId]);
+    if (!examExists) return fail("Đề test không tồn tại.", 404);
+    const existing = await row("SELECT id FROM entrance_test_attempts WHERE admission_id=? LIMIT 1", [admissionId]);
+    if (existing) return json({ attemptId: Number(existing.id), resumed: true });
+    const bundle = await loadExamBundle(examId, true);
+    const maxAuto = bundle?.parts.flatMap(part => part.questions).filter(q => q.questionType !== "writing" && q.questionType !== "speaking").reduce((sum, q) => sum + q.points, 0) ?? 0;
+    const result = await execute("INSERT INTO entrance_test_attempts (admission_id,exam_id,student_id,max_auto_score) VALUES (?,?,?,?)", [admissionId,examId,admission.studentId,maxAuto]);
+    return json({ attemptId: result.insertId }, 201);
+  }
+  if (method === "POST" && body.action === "new_attempt") {
+    if (!Number.isSafeInteger(admissionId) || admissionId < 1) return fail("Thiếu hồ sơ tiếp nhận.");
+    const admission = await row<{ studentId: number; courseId: number; status: string }>("SELECT student_id AS studentId,course_id AS courseId,status FROM student_admissions WHERE id=? LIMIT 1", [admissionId]);
+    if (!admission) return fail("Không tìm thấy hồ sơ tiếp nhận.", 404);
+    if (admission.status !== "waiting_test") return fail("Chỉ tạo bài test mới khi hồ sơ đang chờ test đầu vào.", 409);
+    let finalExamId = await resolveAdmissionExamId(admission.courseId, num(body.examId));
+    if (!finalExamId) {
+      const prior = await row<{ examId: number }>("SELECT exam_id AS examId FROM entrance_test_attempts WHERE admission_id=? LIMIT 1", [admissionId]);
+      finalExamId = Number(prior?.examId) || 0;
+    }
+    if (!finalExamId) return fail("Chọn đề test trước khi làm bài mới.", 409);
+    const bundle = await loadExamBundle(finalExamId, true);
+    if (!bundle) return fail("Đề test không tồn tại.", 404);
+    const maxAuto = bundle.parts.flatMap(part => part.questions).filter(q => q.questionType !== "writing" && q.questionType !== "speaking").reduce((sum, q) => sum + q.points, 0);
+    const newAttemptId = await transaction(async connection => {
+      const [oldRows] = await connection.execute("SELECT id FROM entrance_test_attempts WHERE admission_id=?", [admissionId]);
+      const oldId = Number((oldRows as { id: number }[])[0]?.id) || 0;
+      if (oldId) {
+        await connection.execute("DELETE FROM entrance_test_answers WHERE attempt_id=?", [oldId]);
+        await connection.execute("DELETE FROM entrance_test_attempts WHERE id=?", [oldId]);
+      }
+      const [insert] = await connection.execute(
+        "INSERT INTO entrance_test_attempts (admission_id,exam_id,student_id,max_auto_score) VALUES (?,?,?,?)",
+        [admissionId, finalExamId, admission.studentId, maxAuto],
+      );
+      return Number((insert as { insertId: number }).insertId);
+    });
+    return json({ attemptId: newAttemptId }, 201);
+  }
+  if (method === "POST" && body.action === "save_answer") {
+    const currentAttemptId = num(body.attemptId);
+    const questionId = num(body.questionId);
+    if (!Number.isSafeInteger(currentAttemptId) || !Number.isSafeInteger(questionId)) return fail("Thiếu bài làm hoặc câu hỏi.");
+    const attempt = await row<{ status: string }>("SELECT status FROM entrance_test_attempts WHERE id=? LIMIT 1", [currentAttemptId]);
+    if (!attempt || attempt.status !== "in_progress") return fail("Bài làm đã nộp hoặc không tồn tại.", 409);
+    let audioPath = "";
+    if (body.audioData) {
+      audioPath = await saveBase64Media(`recordings/${currentAttemptId}`, `q-${questionId}-${Date.now()}.webm`, String(body.audioData));
+    }
+    await execute("INSERT INTO entrance_test_answers (attempt_id,question_id,answer_key,answer_text,audio_path) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE answer_key=VALUES(answer_key),answer_text=VALUES(answer_text),audio_path=IF(VALUES(audio_path)='',audio_path,VALUES(audio_path))", [currentAttemptId,questionId,text(body.answerKey),text(body.answerText),audioPath]);
+    return json({ ok: true, audioPath: audioPath || undefined });
+  }
+  if (method === "POST" && body.action === "submit") {
+    const currentAttemptId = num(body.attemptId);
+    const attempt = await row<{ id: number; admissionId: number; examId: number; status: string }>("SELECT id,admission_id AS admissionId,exam_id AS examId,status FROM entrance_test_attempts WHERE id=? LIMIT 1", [currentAttemptId]);
+    if (!attempt || attempt.status !== "in_progress") return fail("Bài làm đã nộp hoặc không tồn tại.", 409);
+    const bundle = await loadExamBundle(Number(attempt.examId), true);
+    if (!bundle) return fail("Không tìm thấy đề thi.", 404);
+    const answers = await rows<{ questionId: number; answerKey: string; answerText: string }>("SELECT question_id AS questionId,answer_key AS answerKey,answer_text AS answerText FROM entrance_test_answers WHERE attempt_id=?", [currentAttemptId]);
+    const answerMap = new Map(answers.map(item => [Number(item.questionId), item]));
+    let autoScore = 0;
+    for (const part of bundle.parts) {
+      for (const question of part.questions) {
+        const saved = answerMap.get(question.id);
+        const graded = gradeStructuredAnswer(question.questionType as QuestionType, question.correctAnswer, saved?.answerKey ?? "", saved?.answerText ?? "", question.points);
+        autoScore += graded.pointsAwarded;
+        await execute("UPDATE entrance_test_answers SET is_correct=?,points_awarded=? WHERE attempt_id=? AND question_id=?", [graded.isCorrect === null ? null : graded.isCorrect ? 1 : 0,graded.pointsAwarded,currentAttemptId,question.id]);
+      }
+    }
+    await execute("UPDATE entrance_test_attempts SET status='submitted',auto_score=?,submitted_at=CURRENT_TIMESTAMP WHERE id=?", [autoScore,currentAttemptId]);
+    return json({ ok: true, autoScore });
+  }
+  if (method === "PATCH" && body.action === "link_course_exam") {
+    const courseId = num(body.courseId);
+    const examId = num(body.examId);
+    if (!Number.isSafeInteger(courseId) || courseId < 1) return fail("Thiếu khóa học.");
+    if (!Number.isSafeInteger(examId) || examId < 1) return fail("Chọn đề test.");
+    const courseRow = await row("SELECT id FROM courses WHERE id=? LIMIT 1", [courseId]);
+    if (!courseRow) return fail("Không tìm thấy khóa học.", 404);
+    const examRow = await row("SELECT id FROM entrance_exams WHERE id=? LIMIT 1", [examId]);
+    if (!examRow) return fail("Không tìm thấy đề thi.", 404);
+    await execute("UPDATE courses SET entrance_exam_id=? WHERE id=?", [examId, courseId]);
+    return json({ ok: true });
+  }
+  if (method === "PATCH" && body.action === "review") {
+    const currentAttemptId = num(body.attemptId);
+    if (!Number.isSafeInteger(currentAttemptId) || currentAttemptId < 1) return fail("Thiếu bài làm.");
+    const manualScore = Number(body.manualScore);
+    if (!Number.isFinite(manualScore) || manualScore < 0) return fail("Điểm chấm tay không hợp lệ.");
+    const advance = body.advanceAdmission === true;
+    await transaction(async connection => {
+      await connection.execute("UPDATE entrance_test_attempts SET manual_score=?,review_note=?,reviewed_at=CURRENT_TIMESTAMP,reviewed_by=?,status='reviewed' WHERE id=?", [manualScore,text(body.reviewNote),access.user.email,currentAttemptId]);
+      if (advance) {
+        const attempt = await row<{ admissionId: number }>("SELECT admission_id AS admissionId FROM entrance_test_attempts WHERE id=? LIMIT 1", [currentAttemptId]);
+        if (attempt) await connection.execute("UPDATE student_admissions SET status='waiting_payment',tested_at=CURRENT_TIMESTAMP WHERE id=? AND status='waiting_test'", [attempt.admissionId]);
+      }
+    });
+    return json({ ok: true });
+  }
+  return fail("Phương thức không được hỗ trợ.", 405);
+}
+
 async function ensureWorkTypes() {
   await execute("CREATE TABLE IF NOT EXISTS work_types (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, code VARCHAR(32) NOT NULL UNIQUE, name VARCHAR(80) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'active', created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)");
   await execute("INSERT IGNORE INTO work_types (code,name) VALUES ('consulting','Tư vấn'),('assistant','Trợ giảng'),('lead_teacher','Dạy chính')");
@@ -1258,6 +1605,8 @@ async function handle(request: Request) {
     if (resource === "supplies") return await suppliesApi(access,method,body,url);
     if (resource === "reports/revenue" && method === "GET") return await revenueReport(access,url);
     if (resource === "reports/admissions" && method === "GET") return await admissionReport(access,url);
+    if (resource === "entrance-exams") return await entranceExamsApi(access,method,body,url);
+    if (resource === "entrance-tests") return await entranceTestsApi(access,method,body,url);
     if (resource === "work-assignments") return await workAssignmentsApi(access,method,body,url);
     return fail("Không tìm thấy API hoặc phương thức không được hỗ trợ.", 404);
   } catch (error) {
