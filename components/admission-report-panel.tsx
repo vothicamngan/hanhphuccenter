@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { ArrowDownToLine } from "lucide-react";
+import { ArrowDownToLine, Calendar } from "lucide-react";
 
 type Row = {
   id: number;
@@ -12,12 +12,64 @@ type Row = {
   referrerName: string;
   status: string;
   paidAmount: number;
+  paidInPeriod: number;
   remainingAmount: number;
   totalDue: number;
 };
 
 const money = (n: number) => `${new Intl.NumberFormat("vi-VN").format(Number(n) || 0)} ₫`;
 const dmY = (iso: string) => (iso ? iso.split("-").reverse().join("/") : "—");
+const maskDate = (value: string) => {
+  const digits = value.replace(/\D/g, "").slice(0, 8);
+  return [digits.slice(0, 2), digits.slice(2, 4), digits.slice(4, 8)].filter(Boolean).join("/");
+};
+const toIsoDate = (value: string) => {
+  const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value.trim());
+  if (!match) return "";
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  const date = new Date(year, month - 1, day);
+  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day
+    ? `${match[3]}-${match[2]}-${match[1]}`
+    : "";
+};
+const isoToDmY = (iso: string) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  return match ? `${match[3]}/${match[2]}/${match[1]}` : "";
+};
+
+function ReportDateField({ label, hint, value, onChange }: { label: string; hint?: string; value: string; onChange: (value: string) => void }) {
+  return (
+    <label className="grid gap-1 text-xs font-semibold text-[#6c5962]">
+      {label}
+      {hint ? <span className="font-normal text-[#96848d]">{hint}</span> : null}
+      <span className="relative block">
+        <input
+          inputMode="numeric"
+          autoComplete="off"
+          placeholder="dd/mm/yyyy"
+          maxLength={10}
+          value={value}
+          onChange={e => onChange(maskDate(e.target.value))}
+          className="h-10 w-full min-w-[9.5rem] rounded-lg border border-[#e8dfe3] bg-white px-3 pr-9 text-sm outline-none focus:border-[#c77682]"
+        />
+        <input
+          type="date"
+          tabIndex={-1}
+          value={toIsoDate(value)}
+          onChange={e => {
+            const [year, month, day] = e.target.value.split("-");
+            if (year && month && day) onChange(`${day}/${month}/${year}`);
+          }}
+          className="absolute right-0 top-0 size-10 opacity-0"
+          aria-label={`Chọn ${label.toLowerCase()}`}
+        />
+        <Calendar size={16} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[#806d76]" />
+      </span>
+    </label>
+  );
+}
 const csvCell = (value: unknown) => `"${String(value ?? "").replaceAll('"', '""')}"`;
 const statusLabel: Record<string, string> = {
   waiting_test: "Chờ test đầu vào",
@@ -43,12 +95,12 @@ async function request<T>(url: string): Promise<T> {
 }
 
 export default function AdmissionReportPanel() {
-  const today = localToday();
-  const [from, setFrom] = useState(monthStart(today));
-  const [to, setTo] = useState(today);
-  const [applied, setApplied] = useState<{ from: string; to: string } | null>(() => ({ from: monthStart(today), to: today }));
+  const todayIso = localToday();
+  const [from, setFrom] = useState(() => isoToDmY(monthStart(todayIso)));
+  const [to, setTo] = useState(() => isoToDmY(todayIso));
+  const [applied, setApplied] = useState<{ from: string; to: string } | null>(() => ({ from: monthStart(todayIso), to: todayIso }));
   const [rows, setRows] = useState<Row[]>([]);
-  const [summary, setSummary] = useState({ count: 0, paidAmount: 0, remainingAmount: 0 });
+  const [summary, setSummary] = useState({ count: 0, paidAmount: 0, paidInPeriod: 0, remainingAmount: 0 });
   const [error, setError] = useState("");
 
   const load = useCallback(async (range: { from: string; to: string }) => {
@@ -61,7 +113,7 @@ export default function AdmissionReportPanel() {
       setError("");
     } catch (e) {
       setRows([]);
-      setSummary({ count: 0, paidAmount: 0, remainingAmount: 0 });
+      setSummary({ count: 0, paidAmount: 0, paidInPeriod: 0, remainingAmount: 0 });
       setError(e instanceof Error ? e.message : "Không thể tải báo cáo.");
     }
   }, []);
@@ -72,16 +124,22 @@ export default function AdmissionReportPanel() {
   }, [applied, load]);
 
   function applyRange() {
-    if (!from || !to) {
-      setError("Chọn đủ từ ngày và đến ngày.");
+    if (!from.trim() || !to.trim()) {
+      setError("Nhập đủ từ ngày và đến ngày.");
       return;
     }
-    if (from > to) {
+    const fromIso = toIsoDate(from);
+    const toIso = toIsoDate(to);
+    if (!fromIso || !toIso) {
+      setError("Ngày phải theo định dạng dd/mm/yyyy và là ngày hợp lệ.");
+      return;
+    }
+    if (fromIso > toIso) {
       setError("Từ ngày không được sau đến ngày.");
       return;
     }
     setError("");
-    setApplied({ from, to });
+    setApplied({ from: fromIso, to: toIso });
   }
 
   function exportCsv() {
@@ -89,10 +147,11 @@ export default function AdmissionReportPanel() {
     const lines: string[][] = [
       ["Báo cáo tiếp nhận", `${dmY(applied.from)} – ${dmY(applied.to)}`],
       ["Số hồ sơ", String(summary.count)],
-      ["Tổng đã đóng", String(summary.paidAmount)],
+      ["Tổng đã thu (lũy kế)", String(summary.paidAmount)],
+      ["Đã thu trong kỳ (theo ngày thu)", String(summary.paidInPeriod)],
       ["Tổng còn lại", String(summary.remainingAmount)],
       [],
-      ["Ngày tiếp nhận", "Mã HV", "Học viên", "Khóa học", "Người tiếp nhận", "Đã đóng", "Còn lại", "Tiến độ"],
+      ["Ngày tiếp nhận", "Mã HV", "Học viên", "Khóa học", "Người tiếp nhận", "Đã đóng (lũy kế)", "Đã thu trong kỳ", "Còn lại", "Tiến độ"],
       ...rows.map(row => [
         dmY(row.receivedDate),
         row.studentCode,
@@ -100,6 +159,7 @@ export default function AdmissionReportPanel() {
         row.courseName,
         row.referrerName,
         String(row.paidAmount),
+        String(row.paidInPeriod ?? 0),
         String(row.remainingAmount),
         statusLabel[row.status] ?? row.status,
       ]),
@@ -116,14 +176,8 @@ export default function AdmissionReportPanel() {
     <div className="space-y-5">
       {error && <p role="alert" className="rounded-xl bg-[#fff4f4] p-3 text-sm text-[#a23848]">{error}</p>}
       <div className="flex flex-wrap items-end gap-3">
-        <label className="grid gap-1 text-xs font-semibold text-[#6c5962]">
-          Từ ngày (ngày tiếp nhận)
-          <input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-10 rounded-lg border border-[#e8dfe3] bg-white px-3 text-sm" />
-        </label>
-        <label className="grid gap-1 text-xs font-semibold text-[#6c5962]">
-          Đến ngày
-          <input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-10 rounded-lg border border-[#e8dfe3] bg-white px-3 text-sm" />
-        </label>
+        <ReportDateField label="Từ ngày" hint="Ngày tiếp nhận · dd/mm/yyyy" value={from} onChange={setFrom} />
+        <ReportDateField label="Đến ngày" hint="dd/mm/yyyy" value={to} onChange={setTo} />
         <button type="button" onClick={applyRange} className="h-10 rounded-lg bg-[#871827] px-4 text-xs font-semibold text-white hover:bg-[#6b111e]">
           Xem báo cáo
         </button>
@@ -137,26 +191,36 @@ export default function AdmissionReportPanel() {
         </button>
       </div>
       {applied && (
-        <div className="grid gap-3 sm:grid-cols-3">
+        <>
+        <p className="text-xs text-[#75646c]">
+          Kỳ báo cáo (ngày tiếp nhận): <strong className="text-[#30232a]">{dmY(applied.from)} – {dmY(applied.to)}</strong>
+        </p>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <article className="rounded-2xl border border-[#eee7ea] bg-white px-4 py-3.5">
             <span className="text-xs font-medium text-[#806d76]">Số hồ sơ tiếp nhận</span>
             <strong className="mt-1 block text-2xl text-[#30232a]">{summary.count}</strong>
           </article>
           <article className="rounded-2xl border border-[#eee7ea] bg-[#edf7f0] px-4 py-3.5">
-            <span className="text-xs font-medium text-[#5d9072]">Tổng đã đóng</span>
+            <span className="text-xs font-medium text-[#5d9072]">Đã thu lũy kế (theo hồ sơ trong kỳ)</span>
             <strong className="mt-1 block text-2xl text-[#347958]">{money(summary.paidAmount)}</strong>
           </article>
+          <article className="rounded-2xl border border-[#eee7ea] bg-[#e8f2fb] px-4 py-3.5">
+            <span className="text-xs font-medium text-[#4a7394]">Đã thu trong kỳ (theo ngày thu)</span>
+            <strong className="mt-1 block text-2xl text-[#2d5f87]">{money(summary.paidInPeriod)}</strong>
+            <span className="mt-1 block text-[10px] leading-snug text-[#6a8aaa]">Cùng cách lọc với Báo cáo thu tiền — chỉ các lần thu của hồ sơ tiếp nhận trong khoảng ngày trên</span>
+          </article>
           <article className="rounded-2xl border border-[#eee7ea] bg-[#fff7ea] px-4 py-3.5">
-            <span className="text-xs font-medium text-[#a5813e]">Tổng còn lại</span>
+            <span className="text-xs font-medium text-[#a5813e]">Còn lại (lũy kế)</span>
             <strong className="mt-1 block text-2xl text-[#9b6b17]">{money(summary.remainingAmount)}</strong>
           </article>
         </div>
+        </>
       )}
       <section className="overflow-hidden rounded-2xl border border-[#eee7ea] bg-white">
         <header className="border-b border-[#f0eaed] px-5 py-4">
           <h2 className="font-bold">Chi tiết theo hồ sơ tiếp nhận</h2>
           <p className="mt-1 text-xs text-[#96848d]">
-            Lọc theo <strong>ngày tiếp nhận</strong> (không theo ngày thu tiền) · Đã đóng = tổng đã thu trên các phiếu học phí của đợt đăng ký này (kể cả thu một phần) · Còn lại = tổng phải thu trên các phiếu trừ đã đóng · Khác với <strong>Báo cáo thu tiền</strong> ở mục Học phí (lọc theo ngày thu).
+            Danh sách theo <strong>ngày tiếp nhận</strong> · Cột <strong>Đã đóng</strong> = đã thu lũy kế trên phiếu của đợt đăng ký · <strong>Còn lại</strong> = học phí phải thu sau giảm (phiếu đầu) trừ đã đóng · So với <strong>Báo cáo thu tiền</strong>: dùng ô xanh dương «Đã thu trong kỳ» với <em>cùng từ ngày–đến ngày</em> (vẫn có thể lệch nếu có thu học phí không qua hồ sơ trong danh sách).
           </p>
         </header>
         {!applied ? (
@@ -171,6 +235,7 @@ export default function AdmissionReportPanel() {
                   <th className="px-4 py-3">KHÓA ĐĂNG KÝ</th>
                   <th className="px-4 py-3">NGƯỜI TIẾP NHẬN</th>
                   <th className="px-4 py-3 text-right">ĐÃ ĐÓNG</th>
+                  <th className="px-4 py-3 text-right">THU TRONG KỲ</th>
                   <th className="px-4 py-3 text-right">CÒN LẠI</th>
                   <th className="px-4 py-3">TIẾN ĐỘ</th>
                 </tr>
@@ -186,6 +251,7 @@ export default function AdmissionReportPanel() {
                     <td className="px-4 py-3.5 text-xs font-medium text-[#5b4650]">{row.courseName}</td>
                     <td className="px-4 py-3.5 text-xs text-[#5b4650]">{row.referrerName}</td>
                     <td className="px-4 py-3.5 text-right font-semibold text-[#347958]">{money(row.paidAmount)}</td>
+                    <td className="px-4 py-3.5 text-right font-semibold text-[#2d5f87]">{money(row.paidInPeriod)}</td>
                     <td className="px-4 py-3.5 text-right font-semibold text-[#9b6b17]">{money(row.remainingAmount)}</td>
                     <td className="px-4 py-3.5">
                       <span className="rounded-full bg-[#f8e8eb] px-2.5 py-1 text-[10px] font-semibold text-[#871827]">
