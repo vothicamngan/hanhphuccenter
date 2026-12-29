@@ -1099,6 +1099,20 @@ function intakeRecordPaidSql(trAlias = "tr") {
   return `IF(COALESCE(pay_agg.pay_cnt, 0) > 0, pay_agg.pay_sum, IF(${trAlias}.status = 'paid', ${trAlias}.final_amount, 0))`;
 }
 
+/** Số phải thu của đợt tiếp nhận: sau giảm giá (phiếu đầu), không dùng học phí niêm yết khi đã có phiếu. */
+function intakeNetDueSql() {
+  const scope = intakeTuitionScopeSql("tr_due");
+  return `COALESCE((
+    SELECT GREATEST(0,
+      IF(tr_due.discount_amount > 0, tr_due.base_amount - tr_due.discount_amount, tr_due.final_amount)
+    )
+    FROM tuition_records tr_due
+    WHERE ${scope}
+    ORDER BY tr_due.id ASC
+    LIMIT 1
+  ), co.tuition)`;
+}
+
 async function admissionReport(access: CenterAccess, url: URL) {
   if (!hasPermission(access, "reception.view")) return fail("Bạn không có quyền xem báo cáo tiếp nhận.", 403);
   const today = dateInVietnam();
@@ -1136,13 +1150,7 @@ async function admissionReport(access: CenterAccess, url: URL) {
       ) pay_agg ON pay_agg.tuition_record_id = tr.id
       WHERE ${intakeTuitionScopeSql("tr")}
     ), 0) AS paidAmount,
-    COALESCE((
-      SELECT GREATEST(0, tr3.base_amount - tr3.discount_amount)
-      FROM tuition_records tr3
-      WHERE ${intakeTuitionScopeSql("tr3")}
-      ORDER BY tr3.id ASC
-      LIMIT 1
-    ), co.tuition) AS totalDue
+    ${intakeNetDueSql()} AS totalDue
   FROM student_admissions a
   JOIN students s ON s.id = a.student_id
   JOIN courses co ON co.id = a.course_id

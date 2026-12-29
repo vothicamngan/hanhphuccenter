@@ -179,7 +179,7 @@ export default function AdmissionReportPanel() {
   function detailTableLines(data: ReportPayload) {
     const header = [
       "STT", "Mã hồ sơ", "Ngày tiếp nhận", "Mã học viên", "Học viên", "Điện thoại", "Khóa học",
-      "Người tiếp nhận", "Phải thu", "Đã đóng", "Còn lại", "Tiến độ",
+      "Người tiếp nhận", "Phải thu (sau giảm)", "Đã đóng", "Còn lại", "Tiến độ",
     ];
     const body = data.admissions.map((row, index) => [
       String(index + 1),
@@ -208,7 +208,7 @@ export default function AdmissionReportPanel() {
       const lines: string[][] = [
         ["BẢNG KÊ TIẾP NHẬN CHI TIẾT"],
         ["Từ ngày", dmY(data.from), "Đến ngày", dmY(data.to)],
-        ["Số hồ sơ", String(data.summary.count), "Tổng phải thu", moneyPlain(data.summary.totalDue)],
+        ["Số hồ sơ", String(data.summary.count), "Tổng phải thu (sau giảm)", moneyPlain(data.summary.totalDue)],
         ["Tổng đã đóng", moneyPlain(data.summary.paidAmount), "Tổng còn lại", moneyPlain(data.summary.remainingAmount)],
         [],
         header,
@@ -256,7 +256,7 @@ export default function AdmissionReportPanel() {
       </style></head><body>
         <h1>BẢNG KÊ TIẾP NHẬN CHI TIẾT</h1>
         <p class="sub">Kỳ ngày tiếp nhận: ${escape(dmY(data.from))} – ${escape(dmY(data.to))}</p>
-        <div class="meta"><span>Số hồ sơ: <b>${data.summary.count}</b></span><span>Tổng phải thu: <b>${escape(money(data.summary.totalDue))}</b></span><span>Đã đóng: <b>${escape(money(data.summary.paidAmount))}</b></span><span>Còn lại: <b>${escape(money(data.summary.remainingAmount))}</b></span></div>
+        <div class="meta"><span>Số hồ sơ: <b>${data.summary.count}</b></span><span>Tổng phải thu (sau giảm): <b>${escape(money(data.summary.totalDue))}</b></span><span>Đã đóng: <b>${escape(money(data.summary.paidAmount))}</b></span><span>Còn lại: <b>${escape(money(data.summary.remainingAmount))}</b></span></div>
         <table><thead><tr>${th}</tr></thead><tbody>${tr}</tbody>
         <tfoot><tr><td colspan="8">TỔNG CỘNG</td><td class="num">${escape(money(data.summary.totalDue))}</td><td class="num">${escape(money(data.summary.paidAmount))}</td><td class="num">${escape(money(data.summary.remainingAmount))}</td><td></td></tr></tfoot></table>
         <button class="print" onclick="window.print()">In bảng kê</button>
@@ -320,7 +320,7 @@ export default function AdmissionReportPanel() {
         <header className="border-b border-[#f0eaed] px-5 py-4">
           <h2 className="font-bold">Chi tiết theo hồ sơ tiếp nhận</h2>
           <p className="mt-1 text-xs text-[#96848d]">
-            Lọc danh sách theo <strong>ngày tiếp nhận</strong> · <strong>Đã đóng</strong> = tổng đã thu trên mọi phiếu của đợt đăng ký (từng lần thu hoặc phiếu đã thu đủ, cùng cách với màn Học phí) · <strong>Còn lại</strong> = học phí phải thu sau giảm trên phiếu đầu tiên trừ đã đóng · Chưa có phiếu thì dùng học phí niêm yết của khóa
+            Lọc danh sách theo <strong>ngày tiếp nhận</strong> · <strong>Phải thu</strong> = doanh thu phải thu thực tế (đã trừ giảm giá trên phiếu đầu đợt đăng ký, hoặc số <em>phải thu</em> trên phiếu nếu không ghi giảm) · <strong>Đã đóng</strong> = tiền đã thu thực tế trên phiếu của đợt (cùng cách màn Học phí) · <strong>Còn lại</strong> = phải thu trừ đã đóng · Chưa có phiếu thì tạm dùng học phí niêm yết khóa
           </p>
         </header>
         {!applied ? (
@@ -334,7 +334,7 @@ export default function AdmissionReportPanel() {
                   <th className="px-4 py-3">HỌC VIÊN</th>
                   <th className="px-4 py-3">KHÓA ĐĂNG KÝ</th>
                   <th className="px-4 py-3">NGƯỜI TIẾP NHẬN</th>
-                  <th className="px-4 py-3 text-right">PHẢI THU</th>
+                  <th className="px-4 py-3 text-right">PHẢI THU (SAU GIẢM)</th>
                   <th className="px-4 py-3 text-right">ĐÃ ĐÓNG</th>
                   <th className="px-4 py-3 text-right">CÒN LẠI</th>
                   <th className="px-4 py-3">TIẾN ĐỘ</th>
