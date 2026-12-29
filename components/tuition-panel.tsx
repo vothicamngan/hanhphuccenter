@@ -263,14 +263,7 @@ export default function TuitionPanel({userName,canUndoPaid=false,canManage=true,
 
     <section className="overflow-hidden rounded-2xl border border-[#eee7ea] bg-white shadow-[0_6px_24px_rgba(61,25,39,.035)]">
       <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#f0eaed] px-5 py-4">
-        <div>
-          <h2 className="font-bold">Báo cáo thu tiền</h2>
-          <p className="mt-1 max-w-xl text-xs text-[#96848d]">
-            Lọc theo <strong>ngày thu tiền</strong> (dd/mm/yyyy) · <strong>Tổng cộng</strong> = mọi lần thu trong kỳ (mọi phiếu).
-            Ba ô thẻ phía trên là <strong>toàn hệ thống</strong>, không theo ngày.
-            <strong>Báo cáo tiếp nhận</strong> gộp đã thu theo từng hồ sơ (không lọc ngày thu); ở đây lọc theo ngày thu và mọi phiếu.
-          </p>
-        </div>
+        <h2 className="font-bold">Báo cáo thu tiền</h2>
         <div className="flex flex-wrap items-end gap-2">
           <CollectionDateField label="Từ ngày (ngày thu)" value={collectionFrom} onChange={v => { setCollectionFrom(v); setAppliedCollectionRange(null); }} />
           <CollectionDateField label="Đến ngày" value={collectionTo} onChange={v => { setCollectionTo(v); setAppliedCollectionRange(null); }} />
