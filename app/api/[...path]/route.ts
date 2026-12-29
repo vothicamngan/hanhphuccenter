@@ -1078,16 +1078,50 @@ function tuitionPaymentSubquery(paymentMethodExpr: string) {
   return `(SELECT tp.tuition_record_id,tp.amount,tp.payment_method,tp.paid_by_name,tp.paid_at FROM tuition_payments tp WHERE DATE_FORMAT(tp.paid_at,'%Y-%m')=? UNION ALL SELECT tr.id,tr.final_amount,${paymentMethodExpr},COALESCE(tr.paid_by_name,''),tr.paid_at FROM tuition_records tr WHERE tr.status='paid' AND DATE_FORMAT(tr.paid_at,'%Y-%m')=? AND NOT EXISTS (SELECT 1 FROM tuition_payments tpx WHERE tpx.tuition_record_id=tr.id))`;
 }
 
+/** Mốc phiếu đầu của đợt tiếp nhận (gồm phiếu mở sẵn / tách «còn lại», không giới hạn 1 ngày). */
+function intakeTuitionAnchorIdSql() {
+  return `COALESCE(
+    (
+      SELECT MIN(tr_anchor.id) FROM tuition_records tr_anchor
+      WHERE tr_anchor.student_id = a.student_id AND tr_anchor.course_id = a.course_id
+        AND tr_anchor.created_at > COALESCE(
+          (SELECT MAX(a_prev.created_at) FROM student_admissions a_prev
+            WHERE a_prev.student_id = a.student_id AND a_prev.course_id = a.course_id AND a_prev.id < a.id),
+          '1970-01-01'
+        )
+        AND (
+          tr_anchor.created_at >= a.created_at
+          OR (a.tuition_record_id IS NOT NULL AND tr_anchor.id <= a.tuition_record_id)
+          OR (
+            a.tuition_record_id IS NULL
+            AND EXISTS (
+              SELECT 1 FROM tuition_payments tp
+              WHERE tp.tuition_record_id = tr_anchor.id AND tp.paid_at >= a.created_at
+            )
+          )
+          OR (
+            a.tuition_record_id IS NULL
+            AND tr_anchor.status = 'paid'
+            AND tr_anchor.paid_at IS NOT NULL
+            AND tr_anchor.paid_at >= a.created_at
+            AND NOT EXISTS (SELECT 1 FROM tuition_payments tp0 WHERE tp0.tuition_record_id = tr_anchor.id)
+          )
+        )
+    ),
+    (
+      SELECT MIN(tr_chain.id) FROM tuition_records tr_chain
+      WHERE tr_chain.student_id = a.student_id AND tr_chain.course_id = a.course_id
+        AND a.tuition_record_id IS NOT NULL AND tr_chain.id <= a.tuition_record_id
+    ),
+    4294967295
+  )`;
+}
+
 /** Phiếu học phí thuộc một hồ sơ tiếp nhận (đợt đăng ký), tránh cộng nhầm lần tiếp nhận sau. */
 function intakeTuitionScopeSql(trAlias = "tr") {
   return `${trAlias}.student_id = a.student_id
     AND ${trAlias}.course_id = a.course_id
-  AND ${trAlias}.id >= (
-      SELECT MIN(tr_anchor.id) FROM tuition_records tr_anchor
-      WHERE tr_anchor.student_id = a.student_id AND tr_anchor.course_id = a.course_id
-        AND tr_anchor.created_at >= DATE_SUB(a.created_at, INTERVAL 1 DAY)
-    )
-    AND ${trAlias}.created_at >= DATE_SUB(a.created_at, INTERVAL 1 DAY)
+    AND ${trAlias}.id >= ${intakeTuitionAnchorIdSql()}
     AND NOT EXISTS (
       SELECT 1 FROM student_admissions a_later
       WHERE a_later.student_id = a.student_id AND a_later.course_id = a.course_id
