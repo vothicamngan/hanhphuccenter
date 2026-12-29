@@ -13,7 +13,6 @@ type Row = {
   referrerName: string;
   status: string;
   paidAmount: number;
-  totalDue: number;
 };
 
 const money = (n: number) => `${new Intl.NumberFormat("vi-VN").format(Number(n) || 0)} ₫`;
@@ -100,7 +99,7 @@ export default function AdmissionReportPanel() {
   const [to, setTo] = useState(() => isoToDmY(todayIso));
   const [applied, setApplied] = useState<{ from: string; to: string } | null>(() => ({ from: monthStart(todayIso), to: todayIso }));
   const [rows, setRows] = useState<Row[]>([]);
-  const [summary, setSummary] = useState({ count: 0, paidAmount: 0, totalDue: 0 });
+  const [summary, setSummary] = useState({ count: 0, paidAmount: 0 });
   const [error, setError] = useState("");
   const [exportBusy, setExportBusy] = useState(false);
 
@@ -110,11 +109,11 @@ export default function AdmissionReportPanel() {
         `/api/reports/admissions?from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}`,
       );
       setRows(data.admissions);
-      setSummary({ count: data.summary.count, paidAmount: data.summary.paidAmount, totalDue: data.summary.totalDue });
+      setSummary(data.summary);
       setError("");
     } catch (e) {
       setRows([]);
-      setSummary({ count: 0, paidAmount: 0, totalDue: 0 });
+      setSummary({ count: 0, paidAmount: 0 });
       setError(e instanceof Error ? e.message : "Không thể tải báo cáo.");
     }
   }, []);
@@ -178,7 +177,7 @@ export default function AdmissionReportPanel() {
   function detailTableLines(data: ReportPayload) {
     const header = [
       "STT", "Mã hồ sơ", "Ngày tiếp nhận", "Mã học viên", "Học viên", "Điện thoại", "Khóa học",
-      "Người tiếp nhận", "Phải thu", "Đã đóng", "Tiến độ",
+      "Người tiếp nhận", "Đã đóng", "Tiến độ",
     ];
     const body = data.admissions.map((row, index) => [
       String(index + 1),
@@ -189,7 +188,6 @@ export default function AdmissionReportPanel() {
       row.studentPhone || "",
       row.courseName,
       row.referrerName,
-      moneyPlain(row.totalDue),
       moneyPlain(row.paidAmount),
       statusLabel[row.status] ?? row.status,
     ]);
@@ -206,12 +204,12 @@ export default function AdmissionReportPanel() {
       const lines: string[][] = [
         ["BẢNG KÊ TIẾP NHẬN CHI TIẾT"],
         ["Từ ngày", dmY(data.from), "Đến ngày", dmY(data.to)],
-        ["Số hồ sơ", String(data.summary.count), "Tổng phải thu", moneyPlain(data.summary.totalDue), "Tổng đã đóng", moneyPlain(data.summary.paidAmount)],
+        ["Số hồ sơ", String(data.summary.count), "Tổng đã đóng", moneyPlain(data.summary.paidAmount)],
         [],
         header,
         ...body,
         [],
-        ["", "", "", "", "", "", "", "TỔNG CỘNG", moneyPlain(data.summary.totalDue), moneyPlain(data.summary.paidAmount), ""],
+        ["", "", "", "", "", "", "", "TỔNG CỘNG", moneyPlain(data.summary.paidAmount), ""],
       ];
       downloadCsv(`bang-ke-tiep-nhan-chi-tiet-${data.from}_${data.to}.csv`, lines);
     } catch (e) {
@@ -236,7 +234,7 @@ export default function AdmissionReportPanel() {
       const escape = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
       const th = header.map(c => `<th>${escape(c)}</th>`).join("");
       const tr = body.map(cols =>
-        `<tr>${cols.map((c, i) => `<td${i >= 8 && i <= 9 ? ' class="num"' : ""}>${i >= 8 && i <= 9 ? escape(money(Number(c) || 0)) : escape(c)}</td>`).join("")}</tr>`,
+        `<tr>${cols.map((c, i) => `<td${i === 8 ? ' class="num"' : ""}>${i === 8 ? escape(money(Number(c) || 0)) : escape(c)}</td>`).join("")}</tr>`,
       ).join("");
       popup.document.write(`<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>Bảng kê tiếp nhận</title><style>
         body{font:13px Arial,sans-serif;color:#30232a;margin:24px}
@@ -253,9 +251,9 @@ export default function AdmissionReportPanel() {
       </style></head><body>
         <h1>BẢNG KÊ TIẾP NHẬN CHI TIẾT</h1>
         <p class="sub">Kỳ ngày tiếp nhận: ${escape(dmY(data.from))} – ${escape(dmY(data.to))}</p>
-        <div class="meta"><span>Số hồ sơ: <b>${data.summary.count}</b></span><span>Tổng phải thu: <b>${escape(money(data.summary.totalDue))}</b></span><span>Tổng đã đóng: <b>${escape(money(data.summary.paidAmount))}</b></span></div>
+        <div class="meta"><span>Số hồ sơ: <b>${data.summary.count}</b></span><span>Tổng đã đóng: <b>${escape(money(data.summary.paidAmount))}</b></span></div>
         <table><thead><tr>${th}</tr></thead><tbody>${tr}</tbody>
-        <tfoot><tr><td colspan="8">TỔNG CỘNG</td><td class="num">${escape(money(data.summary.totalDue))}</td><td class="num">${escape(money(data.summary.paidAmount))}</td><td></td></tr></tfoot></table>
+        <tfoot><tr><td colspan="8">TỔNG CỘNG</td><td class="num">${escape(money(data.summary.paidAmount))}</td><td></td></tr></tfoot></table>
         <button class="print" onclick="window.print()">In bảng kê</button>
       </body></html>`);
       popup.document.close();
@@ -297,14 +295,10 @@ export default function AdmissionReportPanel() {
           <p className="text-xs text-[#75646c]">
             Kỳ báo cáo (ngày tiếp nhận): <strong className="text-[#30232a]">{dmY(applied.from)} – {dmY(applied.to)}</strong>
           </p>
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-2">
             <article className="rounded-2xl border border-[#eee7ea] bg-white px-4 py-3.5">
               <span className="text-xs font-medium text-[#806d76]">Số hồ sơ tiếp nhận</span>
               <strong className="mt-1 block text-2xl text-[#30232a]">{summary.count}</strong>
-            </article>
-            <article className="rounded-2xl border border-[#eee7ea] bg-[#faf5f7] px-4 py-3.5">
-              <span className="text-xs font-medium text-[#806d76]">Tổng phải thu</span>
-              <strong className="mt-1 block text-2xl text-[#30232a]">{money(summary.totalDue)}</strong>
             </article>
             <article className="rounded-2xl border border-[#eee7ea] bg-[#edf7f0] px-4 py-3.5">
               <span className="text-xs font-medium text-[#5d9072]">Tổng đã đóng</span>
@@ -317,21 +311,20 @@ export default function AdmissionReportPanel() {
         <header className="border-b border-[#f0eaed] px-5 py-4">
           <h2 className="font-bold">Chi tiết theo hồ sơ tiếp nhận</h2>
           <p className="mt-1 text-xs text-[#96848d]">
-            Lọc danh sách theo <strong>ngày tiếp nhận</strong> · <strong>Phải thu</strong> và <strong>Đã đóng</strong> theo từng đợt đăng ký (số sau giảm giá trên phiếu khi có) · Chưa có phiếu thì phải thu tạm theo học phí niêm yết khóa
+            Lọc theo <strong>ngày tiếp nhận</strong> · <strong>Đã đóng</strong> = tổng tiền đã thu trên phiếu học phí của đợt đăng ký (cùng cách màn Học phí)
           </p>
         </header>
         {!applied ? (
           <p className="p-8 text-center text-sm text-[#887780]">Chọn khoảng ngày và bấm Xem báo cáo.</p>
         ) : rows.length ? (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[1080px] text-left text-sm">
+            <table className="w-full min-w-[960px] text-left text-sm">
               <thead className="bg-[#fcfafb] text-[10px] font-bold tracking-[.08em] text-[#9b8790]">
                 <tr>
                   <th className="px-5 py-3">NGÀY TIẾP NHẬN</th>
                   <th className="px-4 py-3">HỌC VIÊN</th>
                   <th className="px-4 py-3">KHÓA ĐĂNG KÝ</th>
                   <th className="px-4 py-3">NGƯỜI TIẾP NHẬN</th>
-                  <th className="px-4 py-3 text-right">PHẢI THU</th>
                   <th className="px-4 py-3 text-right">ĐÃ ĐÓNG</th>
                   <th className="px-4 py-3">TIẾN ĐỘ</th>
                 </tr>
@@ -346,7 +339,6 @@ export default function AdmissionReportPanel() {
                     </td>
                     <td className="px-4 py-3.5 text-xs font-medium text-[#5b4650]">{row.courseName}</td>
                     <td className="px-4 py-3.5 text-xs text-[#5b4650]">{row.referrerName}</td>
-                    <td className="px-4 py-3.5 text-right font-semibold text-[#5b4650]">{money(row.totalDue)}</td>
                     <td className="px-4 py-3.5 text-right font-semibold text-[#347958]">{money(row.paidAmount)}</td>
                     <td className="px-4 py-3.5">
                       <span className="rounded-full bg-[#f8e8eb] px-2.5 py-1 text-[10px] font-semibold text-[#871827]">

@@ -1099,20 +1099,6 @@ function intakeRecordPaidSql(trAlias = "tr") {
   return `IF(COALESCE(pay_agg.pay_cnt, 0) > 0, pay_agg.pay_sum, IF(${trAlias}.status = 'paid', ${trAlias}.final_amount, 0))`;
 }
 
-/** Số phải thu của đợt tiếp nhận: sau giảm giá (phiếu đầu), không dùng học phí niêm yết khi đã có phiếu. */
-function intakeNetDueSql() {
-  const scope = intakeTuitionScopeSql("tr_due");
-  return `COALESCE((
-    SELECT GREATEST(0,
-      IF(tr_due.discount_amount > 0, tr_due.base_amount - tr_due.discount_amount, tr_due.final_amount)
-    )
-    FROM tuition_records tr_due
-    WHERE ${scope}
-    ORDER BY tr_due.id ASC
-    LIMIT 1
-  ), co.tuition)`;
-}
-
 async function admissionReport(access: CenterAccess, url: URL) {
   if (!hasPermission(access, "reception.view")) return fail("Bạn không có quyền xem báo cáo tiếp nhận.", 403);
   const today = dateInVietnam();
@@ -1131,7 +1117,6 @@ async function admissionReport(access: CenterAccess, url: URL) {
     referrerName: string;
     status: string;
     paidAmount: unknown;
-    totalDue: unknown;
   }>(`SELECT a.id,
     DATE(a.created_at) AS receivedDate,
     s.code AS studentCode,
@@ -1149,8 +1134,7 @@ async function admissionReport(access: CenterAccess, url: URL) {
         GROUP BY tuition_record_id
       ) pay_agg ON pay_agg.tuition_record_id = tr.id
       WHERE ${intakeTuitionScopeSql("tr")}
-    ), 0) AS paidAmount,
-    ${intakeNetDueSql()} AS totalDue
+    ), 0) AS paidAmount
   FROM student_admissions a
   JOIN students s ON s.id = a.student_id
   JOIN courses co ON co.id = a.course_id
@@ -1159,8 +1143,6 @@ async function admissionReport(access: CenterAccess, url: URL) {
   ORDER BY a.created_at DESC, a.id DESC`, [from, to]);
   const admissions = raw.map(item => {
     const paidAmount = revenueAmount(item.paidAmount);
-    const totalDue = revenueAmount(item.totalDue);
-    const remainingAmount = Math.max(0, totalDue - paidAmount);
     return {
       id: Number(item.id),
       receivedDate: String(item.receivedDate ?? "").slice(0, 10),
@@ -1171,18 +1153,14 @@ async function admissionReport(access: CenterAccess, url: URL) {
       referrerName: String(item.referrerName ?? "Chưa ghi người tiếp nhận"),
       status: String(item.status ?? ""),
       paidAmount,
-      totalDue,
-      remainingAmount,
     };
   });
   const summary = admissions.reduce(
     (acc, row) => ({
       count: acc.count + 1,
       paidAmount: acc.paidAmount + row.paidAmount,
-      totalDue: acc.totalDue + row.totalDue,
-      remainingAmount: acc.remainingAmount + row.remainingAmount,
     }),
-    { count: 0, paidAmount: 0, totalDue: 0, remainingAmount: 0 },
+    { count: 0, paidAmount: 0 },
   );
   return json({ from, to, admissions, summary });
 }
