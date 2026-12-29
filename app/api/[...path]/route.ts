@@ -686,16 +686,45 @@ async function admissionsApi(access: CenterAccess, method: string, body: Body) {
   }
   if (method === "GET") return json({ admissions: await rows("SELECT a.id,a.student_id AS studentId,s.code AS studentCode,s.full_name AS studentName,s.phone,s.guardian_name AS guardianName,s.guardian_phone AS guardianPhone,a.course_id AS courseId,co.name AS courseName,co.tuition,a.referrer_employee_id AS referrerEmployeeId,ref.full_name AS referrerName,a.commission_percent AS commissionPercent,a.status,a.tuition_record_id AS tuitionRecordId,tr.status AS tuitionStatus,tr.final_amount AS finalAmount,a.class_id AS classId,cl.name AS className,a.created_at AS createdAt,a.tested_at AS testedAt,a.assigned_at AS assignedAt FROM student_admissions a JOIN students s ON s.id=a.student_id JOIN courses co ON co.id=a.course_id LEFT JOIN employees ref ON ref.id=a.referrer_employee_id LEFT JOIN tuition_records tr ON tr.id=a.tuition_record_id LEFT JOIN center_classes cl ON cl.id=a.class_id ORDER BY a.id DESC") });
   if (method === "POST") {
-    const fullName = text(body.fullName), courseId = num(body.courseId);
-    if (!fullName || !Number.isSafeInteger(courseId) || courseId < 1) return fail("Vui lòng nhập tên học viên và chọn khóa học đăng ký.");
+    const courseId = num(body.courseId);
+    const existingStudentId = num(body.studentId);
+    const fullName = text(body.fullName);
+    if (!Number.isSafeInteger(courseId) || courseId < 1) return fail("Vui lòng chọn khóa học đăng ký.");
     if (!await row("SELECT id FROM courses WHERE id=? AND status='active' LIMIT 1", [courseId])) return fail("Khóa học không tồn tại hoặc đã tạm ngưng.");
+    const referrerEmployeeId = num(body.referrerEmployeeId) || null;
+    const commissionPercent = num(body.commissionPercent || 0);
+    if (commissionPercent < 0 || commissionPercent > 100) return fail("Tỷ lệ hoa hồng phải từ 0 đến 100%.");
+    if (Number.isSafeInteger(existingStudentId) && existingStudentId > 0) {
+      const existing = await row<{ id: number; code: string; status: string }>(
+        "SELECT id, code, status FROM students WHERE id=? LIMIT 1",
+        [existingStudentId],
+      );
+      if (!existing || existing.status !== "active") return fail("Học viên không tồn tại hoặc đã tạm ngưng.", 404);
+      const admission = await transaction(async connection => {
+        await connection.execute(
+          "UPDATE students SET phone=?,guardian_name=?,guardian_phone=?,note=IF(?='',note,?) WHERE id=?",
+          [text(body.phone), text(body.guardianName), text(body.guardianPhone), text(body.note), text(body.note), existingStudentId],
+        );
+        const [admissionResult] = await connection.execute(
+          "INSERT INTO student_admissions (student_id,course_id,referrer_employee_id,commission_percent,status) VALUES (?,?,?,?,'waiting_test')",
+          [existingStudentId, courseId, referrerEmployeeId, commissionPercent],
+        );
+        return { studentId: existingStudentId, id: (admissionResult as { insertId: number }).insertId, code: existing.code };
+      });
+      return json(admission, 201);
+    }
+    if (!fullName) return fail("Vui lòng chọn học viên có sẵn hoặc nhập tên học viên mới.");
     const code = await nextStudentCode();
-    const referrerEmployeeId=num(body.referrerEmployeeId)||null, commissionPercent=num(body.commissionPercent||0);
-    if(commissionPercent<0||commissionPercent>100)return fail("Tỷ lệ hoa hồng phải từ 0 đến 100%.");
-    const admission = await transaction(async (connection) => {
-      const [studentResult] = await connection.execute("INSERT INTO students (code,full_name,phone,guardian_name,guardian_phone,status,note) VALUES (?,?,?,?,?,'active',?)", [code,fullName,text(body.phone),text(body.guardianName),text(body.guardianPhone),text(body.note)]);
+    const admission = await transaction(async connection => {
+      const [studentResult] = await connection.execute(
+        "INSERT INTO students (code,full_name,phone,guardian_name,guardian_phone,status,note) VALUES (?,?,?,?,?,'active',?)",
+        [code, fullName, text(body.phone), text(body.guardianName), text(body.guardianPhone), text(body.note)],
+      );
       const studentId = (studentResult as { insertId: number }).insertId;
-      const [admissionResult] = await connection.execute("INSERT INTO student_admissions (student_id,course_id,referrer_employee_id,commission_percent,status) VALUES (?,?,?,?,'waiting_test')", [studentId,courseId,referrerEmployeeId,commissionPercent]);
+      const [admissionResult] = await connection.execute(
+        "INSERT INTO student_admissions (student_id,course_id,referrer_employee_id,commission_percent,status) VALUES (?,?,?,?,'waiting_test')",
+        [studentId, courseId, referrerEmployeeId, commissionPercent],
+      );
       return { studentId, id: (admissionResult as { insertId: number }).insertId };
     });
     return json({ ...admission, code }, 201);

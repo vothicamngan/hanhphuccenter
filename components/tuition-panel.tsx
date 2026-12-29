@@ -3,6 +3,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { BookOpen, Calendar, Check, CircleDollarSign, Clock3, Pencil, Plus, Printer, ReceiptText, RefreshCw, Search, X } from "lucide-react";
 import { usePagedList } from "@/components/list-pager";
+import { normalizeSearchText } from "@/components/search-select";
 
 export type Course = { id: number; name: string; category: string; durationMonths: number; billingUnit:"month"|"session"; lessonCount:number; tuition: number; status: string; entranceExamId?: number | null };
 export type EntranceExamOption = { id: number; title: string; code: string };
@@ -121,9 +122,9 @@ export default function TuitionPanel({userName,canUndoPaid=false,canManage=true,
 
   useEffect(() => { void reload(); }, [reload]);
   const filteredRecords = useMemo(() => {
-    const term = studentSearch.trim().toLocaleLowerCase("vi");
+    const term = normalizeSearchText(studentSearch.trim());
     if (!term) return records;
-    return records.filter(row => `${row.studentName} ${row.studentCode} ${row.studentPhone}`.toLocaleLowerCase("vi").includes(term));
+    return records.filter(row => normalizeSearchText(`${row.studentName} ${row.studentCode} ${row.studentPhone}`).includes(term));
   }, [records, studentSearch]);
   const visibleRecords = useMemo(() => filteredRecords.filter(row => row.status === paymentTab), [filteredRecords, paymentTab]);
   const invoicePage = usePagedList(visibleRecords, `${studentSearch}|${paymentTab}`);
@@ -309,8 +310,14 @@ export function TuitionModal({ courses, students, classes=[], busy, onClose, onS
   const [studentId, setStudentId] = useState(String(initialStudent?.id ?? ""));
   const [studentQuery, setStudentQuery] = useState(initialStudent ? studentLabel(initialStudent) : "");
   const [studentOpen, setStudentOpen] = useState(false);
-  const studentKeyword = studentQuery.trim().toLowerCase();
-  const visibleStudents = !studentOpen || studentQuery === (students.find(student => String(student.id) === studentId) ? studentLabel(students.find(student => String(student.id) === studentId)!) : "") ? students : students.filter(student => studentLabel(student).toLowerCase().includes(studentKeyword));
+  const studentKeyword = normalizeSearchText(studentQuery.trim());
+  const selectedStudent = students.find(student => String(student.id) === studentId);
+  const selectedLabel = selectedStudent ? studentLabel(selectedStudent) : "";
+  const visibleStudents = studentOpen
+    ? studentKeyword && studentQuery !== selectedLabel
+      ? students.filter(student => normalizeSearchText(studentLabel(student)).includes(studentKeyword))
+      : students
+    : [];
   const course = courses.find(item => item.id === Number(courseId));
   const discountInput = Math.max(0, Number(discountValue) || 0);
   const isCustomRecord = record?.collectionType === "custom";

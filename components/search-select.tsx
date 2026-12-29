@@ -5,8 +5,12 @@ import { Check, ChevronDown, Search } from "lucide-react";
 
 export type SearchSelectOption = { value: string; label: string; disabled?: boolean };
 
+export function normalizeSearchText(value: string) {
+  return value.normalize("NFD").replace(/[\u0300-\u036f]/gu, "").replace(/đ/g, "d").replace(/Đ/g, "D").toLocaleLowerCase("vi");
+}
+
 function normalize(value: string) {
-  return value.normalize("NFD").replace(/[\u0300-\u036f]/gu, "").toLocaleLowerCase("vi");
+  return normalizeSearchText(value);
 }
 
 export default function SearchSelect({
