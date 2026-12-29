@@ -88,9 +88,9 @@ export default function TuitionPanel({userName,canUndoPaid=false,canManage=true,
     return sum;
   }, { charged: 0, paid: 0, unpaid: 0 }), [records]);
   const summaryCards = [
-    { Icon: CircleDollarSign, title: "Tổng học phí", amount: totals.charged, color: "text-[#871827]", background: "bg-[#f8e8eb]" },
-    { Icon: Check, title: "Đã thu", amount: totals.paid, color: "text-[#347958]", background: "bg-[#eaf5ee]" },
-    { Icon: Clock3, title: "Chưa thu", amount: totals.unpaid, color: "text-[#a57118]", background: "bg-[#fff5df]" },
+    { Icon: CircleDollarSign, title: "Tổng học phí (mọi phiếu)", amount: totals.charged, color: "text-[#871827]", background: "bg-[#f8e8eb]" },
+    { Icon: Check, title: "Đã thu (mọi phiếu)", amount: totals.paid, color: "text-[#347958]", background: "bg-[#eaf5ee]" },
+    { Icon: Clock3, title: "Chưa thu (mọi phiếu)", amount: totals.unpaid, color: "text-[#a57118]", background: "bg-[#fff5df]" },
   ];
   const collectionRecords = appliedCollectionRange ? records.flatMap(row=>{
     const history=row.payments?.length?row.payments:row.status==="paid"&&row.paidAt?[{id:0,amount:row.finalAmount,paymentMethod:row.paymentMethod,paidByName:row.paidByName,paidAt:row.paidAt}]:[];

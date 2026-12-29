@@ -1078,6 +1078,24 @@ function tuitionPaymentSubquery(paymentMethodExpr: string) {
   return `(SELECT tp.tuition_record_id,tp.amount,tp.payment_method,tp.paid_by_name,tp.paid_at FROM tuition_payments tp WHERE DATE_FORMAT(tp.paid_at,'%Y-%m')=? UNION ALL SELECT tr.id,tr.final_amount,${paymentMethodExpr},COALESCE(tr.paid_by_name,''),tr.paid_at FROM tuition_records tr WHERE tr.status='paid' AND DATE_FORMAT(tr.paid_at,'%Y-%m')=? AND NOT EXISTS (SELECT 1 FROM tuition_payments tpx WHERE tpx.tuition_record_id=tr.id))`;
 }
 
+/** Phiếu học phí thuộc một hồ sơ tiếp nhận (đợt đăng ký), tránh cộng nhầm lần tiếp nhận sau. */
+function intakeTuitionScopeSql(trAlias = "tr") {
+  return `${trAlias}.student_id = a.student_id
+    AND ${trAlias}.course_id = a.course_id
+    AND ${trAlias}.id >= COALESCE(
+      a.tuition_record_id,
+      (SELECT MIN(tr_anchor.id) FROM tuition_records tr_anchor
+        WHERE tr_anchor.student_id = a.student_id AND tr_anchor.course_id = a.course_id
+          AND tr_anchor.created_at >= DATE_SUB(a.created_at, INTERVAL 1 DAY))
+    )
+    AND ${trAlias}.created_at >= DATE_SUB(a.created_at, INTERVAL 1 DAY)
+    AND NOT EXISTS (
+      SELECT 1 FROM student_admissions a_later
+      WHERE a_later.student_id = a.student_id AND a_later.course_id = a.course_id
+        AND a_later.id > a.id AND a_later.created_at <= ${trAlias}.created_at
+    )`;
+}
+
 async function admissionReport(access: CenterAccess, url: URL) {
   if (!hasPermission(access, "reception.view")) return fail("Bạn không có quyền xem báo cáo tiếp nhận.", 403);
   const today = dateInVietnam();
@@ -1104,23 +1122,22 @@ async function admissionReport(access: CenterAccess, url: URL) {
     COALESCE(ref.full_name,'Chưa ghi người tiếp nhận') AS referrerName,
     a.status,
     COALESCE((
-      SELECT SUM(p.amount)
-      FROM tuition_payments p
-      INNER JOIN tuition_records tr ON tr.id = p.tuition_record_id
-      WHERE tr.student_id = a.student_id AND tr.course_id = a.course_id
-        AND tr.id >= COALESCE((
-          SELECT MIN(tr2.id) FROM tuition_records tr2
-          WHERE tr2.student_id = a.student_id AND tr2.course_id = a.course_id
-            AND tr2.created_at >= DATE_SUB(a.created_at, INTERVAL 1 DAY)
-        ), 1)
+      SELECT SUM(
+        IF(COALESCE(pay_agg.pay_cnt, 0) > 0, pay_agg.pay_sum,
+          IF(tr.status = 'paid', tr.final_amount, 0))
+      )
+      FROM tuition_records tr
+      LEFT JOIN (
+        SELECT tuition_record_id, COUNT(*) AS pay_cnt, SUM(amount) AS pay_sum
+        FROM tuition_payments
+        GROUP BY tuition_record_id
+      ) pay_agg ON pay_agg.tuition_record_id = tr.id
+      WHERE ${intakeTuitionScopeSql("tr")}
     ), 0) AS paidAmount,
     COALESCE((
-      SELECT GREATEST(0, tr3.base_amount - tr3.discount_amount)
+      SELECT NULLIF(SUM(tr3.final_amount), 0)
       FROM tuition_records tr3
-      WHERE tr3.student_id = a.student_id AND tr3.course_id = a.course_id
-        AND tr3.created_at >= DATE_SUB(a.created_at, INTERVAL 1 DAY)
-      ORDER BY tr3.id ASC
-      LIMIT 1
+      WHERE ${intakeTuitionScopeSql("tr3")}
     ), co.tuition) AS totalDue
   FROM student_admissions a
   JOIN students s ON s.id = a.student_id

@@ -156,7 +156,7 @@ export default function AdmissionReportPanel() {
         <header className="border-b border-[#f0eaed] px-5 py-4">
           <h2 className="font-bold">Chi tiết theo hồ sơ tiếp nhận</h2>
           <p className="mt-1 text-xs text-[#96848d]">
-            Lọc theo ngày tạo hồ sơ · Đã đóng = tổng các lần thu học phí của khóa đăng ký · Còn lại = nghĩa vụ sau giảm giá trừ đã đóng
+            Lọc theo <strong>ngày tiếp nhận</strong> (không theo ngày thu tiền) · Đã đóng = tổng đã thu trên các phiếu học phí của đợt đăng ký này (kể cả thu một phần) · Còn lại = tổng phải thu trên các phiếu trừ đã đóng · Khác với <strong>Báo cáo thu tiền</strong> ở mục Học phí (lọc theo ngày thu).
           </p>
         </header>
         {!applied ? (
