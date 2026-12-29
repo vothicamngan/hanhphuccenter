@@ -1,7 +1,7 @@
 ﻿"use client";
 
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import { BookOpen, Check, CircleDollarSign, Clock3, Pencil, Plus, Printer, ReceiptText, RefreshCw, Search, X } from "lucide-react";
+import { BookOpen, Calendar, Check, CircleDollarSign, Clock3, Pencil, Plus, Printer, ReceiptText, RefreshCw, Search, X } from "lucide-react";
 import { usePagedList } from "@/components/list-pager";
 
 export type Course = { id: number; name: string; category: string; durationMonths: number; billingUnit:"month"|"session"; lessonCount:number; tuition: number; status: string; entranceExamId?: number | null };
@@ -14,6 +14,61 @@ type TuitionRecord = { id: number; studentId: number; studentCode: string; stude
 const input = "h-10 w-full rounded-lg border border-[#e8dfe3] bg-white px-3 text-sm outline-none transition placeholder:text-[#b2a2a9] focus:border-[#c77682] focus:ring-4 focus:ring-[#871827]/[.07]";
 const label = "grid gap-1.5 text-xs font-semibold text-[#6c5962]";
 const formatMoney = (amount: number) => `${new Intl.NumberFormat("vi-VN").format(Number(amount) || 0)} ₫`;
+const maskDate = (value: string) => {
+  const digits = value.replace(/\D/g, "").slice(0, 8);
+  return [digits.slice(0, 2), digits.slice(2, 4), digits.slice(4, 8)].filter(Boolean).join("/");
+};
+const toIsoDate = (value: string) => {
+  const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value.trim());
+  if (!match) return "";
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  const date = new Date(year, month - 1, day);
+  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day
+    ? `${match[3]}-${match[2]}-${match[1]}`
+    : "";
+};
+const isoToDmY = (iso: string) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  return match ? `${match[3]}/${match[2]}/${match[1]}` : iso;
+};
+const localTodayIso = () => {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const get = (type: string) => parts.find(part => part.type === type)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+};
+
+function CollectionDateField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+  return (
+    <label className="grid gap-1 text-xs font-semibold text-[#6c5962]">
+      {label}
+      <span className="relative block">
+        <input
+          inputMode="numeric"
+          autoComplete="off"
+          placeholder="dd/mm/yyyy"
+          maxLength={10}
+          value={value}
+          onChange={e => onChange(maskDate(e.target.value))}
+          className="h-9 w-full min-w-[9rem] rounded-lg border border-[#e8dfe3] bg-white px-2 pr-8 text-sm outline-none focus:border-[#c77682]"
+        />
+        <input
+          type="date"
+          tabIndex={-1}
+          value={toIsoDate(value)}
+          onChange={e => {
+            const [year, month, day] = e.target.value.split("-");
+            if (year && month && day) onChange(`${day}/${month}/${year}`);
+          }}
+          className="absolute right-0 top-0 h-9 w-9 opacity-0"
+          aria-label={`Chọn ${label.toLowerCase()}`}
+        />
+        <Calendar size={14} className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[#806d76]" />
+      </span>
+    </label>
+  );
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const wpConfig=(window as Window & {HP_CENTER_CONFIG?:{restUrl:string;nonce:string}}).HP_CENTER_CONFIG;
@@ -39,8 +94,8 @@ export default function TuitionPanel({userName,canUndoPaid=false,canManage=true,
   const [paymentTab, setPaymentTab] = useState<"unpaid" | "paid">("unpaid");
   const [paymentMethods, setPaymentMethods] = useState<Record<number,string>>({});
   const [paymentRecord, setPaymentRecord] = useState<TuitionRecord|null>(null);
-  const [collectionFrom, setCollectionFrom] = useState(() => {const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-01`;});
-  const [collectionTo, setCollectionTo] = useState(() => {const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;});
+  const [collectionFrom, setCollectionFrom] = useState(() => isoToDmY(`${localTodayIso().slice(0, 7)}-01`));
+  const [collectionTo, setCollectionTo] = useState(() => isoToDmY(localTodayIso()));
   const [appliedCollectionRange, setAppliedCollectionRange] = useState<{from:string;to:string}|null>(null);
 
   const reload = useCallback(async () => {
@@ -97,6 +152,25 @@ export default function TuitionPanel({userName,canUndoPaid=false,canManage=true,
     return history.filter(payment=>payment.paidAt.slice(0,10)>=appliedCollectionRange.from&&payment.paidAt.slice(0,10)<=appliedCollectionRange.to).map(payment=>({...row,paymentId:payment.id,finalAmount:Number(payment.amount),paidAt:payment.paidAt,paymentMethod:payment.paymentMethod,paidByName:payment.paidByName}));
   }).sort((a,b)=>(b.paidAt||"").localeCompare(a.paidAt||"")) : [];
   const collectionTotals = collectionRecords.reduce((sum,row)=>{sum.total+=Number(row.finalAmount)||0;sum.count++;const method=(['cash','bank_transfer','card','other'].includes(row.paymentMethod)?row.paymentMethod:'cash') as keyof typeof sum.byMethod;sum.byMethod[method]+=Number(row.finalAmount)||0;return sum;},{total:0,count:0,byMethod:{cash:0,bank_transfer:0,card:0,other:0}});
+
+  function applyCollectionReport() {
+    if (!collectionFrom.trim() || !collectionTo.trim()) {
+      setError("Nhập đủ từ ngày và đến ngày cho báo cáo thu tiền.");
+      return;
+    }
+    const fromIso = toIsoDate(collectionFrom);
+    const toIso = toIsoDate(collectionTo);
+    if (!fromIso || !toIso) {
+      setError("Ngày thu phải theo định dạng dd/mm/yyyy và là ngày hợp lệ.");
+      return;
+    }
+    if (fromIso > toIso) {
+      setError("Từ ngày không được sau đến ngày.");
+      return;
+    }
+    setError("");
+    setAppliedCollectionRange({ from: fromIso, to: toIso });
+  }
 
   function exportCollectionReport() {
     const csvCell=(value:unknown)=>`"${String(value??"").replace(/"/g,'""')}"`;
@@ -188,8 +262,29 @@ export default function TuitionPanel({userName,canUndoPaid=false,canManage=true,
     </div>
 
     <section className="overflow-hidden rounded-2xl border border-[#eee7ea] bg-white shadow-[0_6px_24px_rgba(61,25,39,.035)]">
-      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#f0eaed] px-5 py-4"><div><h2 className="font-bold">Báo cáo thu tiền</h2><p className="mt-1 text-xs text-[#96848d]">Chọn khoảng ngày và bấm Xem để hiện kết quả</p></div><div className="flex flex-wrap items-end gap-2"><label className="grid gap-1 text-xs font-semibold text-[#6c5962]">Từ ngày<input type="date" value={collectionFrom} onChange={event=>{setCollectionFrom(event.target.value);setAppliedCollectionRange(null);}} className="h-9 rounded-lg border border-[#e8dfe3] bg-white px-2 text-sm"/></label><label className="grid gap-1 text-xs font-semibold text-[#6c5962]">Đến ngày<input type="date" value={collectionTo} onChange={event=>{setCollectionTo(event.target.value);setAppliedCollectionRange(null);}} className="h-9 rounded-lg border border-[#e8dfe3] bg-white px-2 text-sm"/></label><button onClick={()=>{setAppliedCollectionRange({from:collectionFrom,to:collectionTo});}} disabled={!collectionFrom||!collectionTo||collectionFrom>collectionTo} className="h-9 rounded-lg border border-[#e9dfe4] px-3 text-xs font-semibold text-[#76636d] disabled:opacity-50">Xem báo cáo</button><button onClick={exportCollectionReport} disabled={!appliedCollectionRange||!collectionRecords.length} className="h-9 rounded-lg bg-[#871827] px-3 text-xs font-semibold text-white disabled:opacity-50">Xuất CSV</button></div></div>
-      {appliedCollectionRange && <div className="flex flex-wrap gap-x-6 gap-y-1 border-b border-[#f3edf0] bg-[#fcfafb] px-5 py-3 text-xs"><span>Số phiếu: <b>{collectionTotals.count}</b></span><span>Tổng cộng: <b className="text-[#871827]">{formatMoney(collectionTotals.total)}</b></span></div>}
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#f0eaed] px-5 py-4">
+        <div>
+          <h2 className="font-bold">Báo cáo thu tiền</h2>
+          <p className="mt-1 max-w-xl text-xs text-[#96848d]">
+            Lọc theo <strong>ngày thu tiền</strong> (dd/mm/yyyy) · <strong>Tổng cộng</strong> = mọi lần thu trong kỳ (mọi phiếu).
+            Ba ô thẻ phía trên là <strong>toàn hệ thống</strong>, không theo ngày.
+            So với <strong>Báo cáo tiếp nhận</strong>: dùng cùng khoảng ngày; ô «Đã thu trong kỳ» ở tiếp nhận ≤ «Tổng cộng» ở đây (vì đây gồm cả thu không qua hồ sơ trong danh sách tiếp nhận).
+          </p>
+        </div>
+        <div className="flex flex-wrap items-end gap-2">
+          <CollectionDateField label="Từ ngày (ngày thu)" value={collectionFrom} onChange={v => { setCollectionFrom(v); setAppliedCollectionRange(null); }} />
+          <CollectionDateField label="Đến ngày" value={collectionTo} onChange={v => { setCollectionTo(v); setAppliedCollectionRange(null); }} />
+          <button type="button" onClick={applyCollectionReport} className="h-9 rounded-lg border border-[#e9dfe4] px-3 text-xs font-semibold text-[#76636d]">Xem báo cáo</button>
+          <button type="button" onClick={exportCollectionReport} disabled={!appliedCollectionRange || !collectionRecords.length} className="h-9 rounded-lg bg-[#871827] px-3 text-xs font-semibold text-white disabled:opacity-50">Xuất CSV</button>
+        </div>
+      </div>
+      {appliedCollectionRange && (
+        <div className="flex flex-wrap gap-x-6 gap-y-1 border-b border-[#f3edf0] bg-[#fcfafb] px-5 py-3 text-xs">
+          <span>Kỳ (ngày thu): <b>{isoToDmY(appliedCollectionRange.from)} – {isoToDmY(appliedCollectionRange.to)}</b></span>
+          <span>Số lần thu: <b>{collectionTotals.count}</b></span>
+          <span>Tổng cộng: <b className="text-[#871827]">{formatMoney(collectionTotals.total)}</b></span>
+        </div>
+      )}
       {appliedCollectionRange && (collectionRecords.length ? <div className="overflow-x-auto"><table className="w-full min-w-[900px] text-left text-sm"><thead className="bg-[#fcfafb] text-[10px] font-bold tracking-[.06em] text-[#9b8790]"><tr><th className="px-5 py-3">NGÀY THU</th><th className="px-4 py-3">MÃ PHIẾU</th><th className="px-4 py-3">HỌC VIÊN</th><th className="px-4 py-3">KHÓA HỌC</th><th className="px-4 py-3">HÌNH THỨC</th><th className="px-4 py-3">NGƯỜI THU</th><th className="px-5 py-3 text-right">SỐ TIỀN</th></tr></thead><tbody>{collectionRecords.map(row=><tr key={`${row.id}-${row.paymentId??0}`} className="border-t border-[#f3edf0]"><td className="px-5 py-3">{new Date(`${row.paidAt!.slice(0,10)}T12:00:00`).toLocaleDateString("vi-VN")}</td><td className="px-4 py-3">PT-{String(row.id).padStart(6,"0")}{row.paymentId?`-T${String(row.paymentId).padStart(4,"0")}`:""}</td><td className="px-4 py-3"><span className="font-medium">{row.studentName}</span><span className="block text-[10px] text-[#96848d]">{row.studentCode}</span></td><td className="px-4 py-3">{row.courseName}</td><td className="px-4 py-3">{({cash:"Tiền mặt",bank_transfer:"Chuyển khoản",card:"Thẻ",other:"Khác"} as Record<string,string>)[row.paymentMethod]||"Tiền mặt"}</td><td className="px-4 py-3">{row.paidByName||"—"}</td><td className="px-5 py-3 text-right font-semibold text-[#871827]">{formatMoney(row.finalAmount)}</td></tr>)}</tbody><tfoot className="border-t-2 border-[#eadfe4] bg-[#fcfafb]"><tr><td className="px-5 py-3 font-bold" colSpan={6}>TỔNG CỘNG · {collectionTotals.count} phiếu</td><td className="px-5 py-3 text-right font-bold text-[#871827]">{formatMoney(collectionTotals.total)}</td></tr></tfoot></table></div> : <p className="p-7 text-center text-sm text-[#887780]">Không có phiếu thu trong khoảng ngày này.</p>)}
       {appliedCollectionRange && <div className="border-t border-[#f0eaed] px-5 py-4"><h3 className="mb-3 text-sm font-bold">Tổng hợp theo hình thức thanh toán</h3><div className="overflow-x-auto"><table className="w-full min-w-[480px] text-sm"><thead className="text-left text-[10px] font-bold text-[#9b8790]"><tr><th className="py-2">HÌNH THỨC</th><th className="py-2 text-center">SỐ PHIẾU</th><th className="py-2 text-right">TỔNG TIỀN</th></tr></thead><tbody>{([['cash','Tiền mặt'],['bank_transfer','Chuyển khoản'],['card','Thẻ'],['other','Khác']] as const).map(([key,label])=>{const count=collectionRecords.filter(row=>(row.paymentMethod||'cash')===key).length;return <tr key={key} className="border-t border-[#f3edf0]"><td className="py-2">{label}</td><td className="py-2 text-center">{count}</td><td className="py-2 text-right font-semibold">{formatMoney(collectionTotals.byMethod[key])}</td></tr>})}</tbody></table></div></div>}
     </section>

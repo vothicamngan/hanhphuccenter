@@ -207,7 +207,7 @@ export default function AdmissionReportPanel() {
           <article className="rounded-2xl border border-[#eee7ea] bg-[#e8f2fb] px-4 py-3.5">
             <span className="text-xs font-medium text-[#4a7394]">Đã thu trong kỳ (theo ngày thu)</span>
             <strong className="mt-1 block text-2xl text-[#2d5f87]">{money(summary.paidInPeriod)}</strong>
-            <span className="mt-1 block text-[10px] leading-snug text-[#6a8aaa]">Cùng cách lọc với Báo cáo thu tiền — chỉ các lần thu của hồ sơ tiếp nhận trong khoảng ngày trên</span>
+            <span className="mt-1 block text-[10px] leading-snug text-[#6a8aaa]">Ngày thu = cùng từ–đến ngày; chỉ thu của hồ sơ tiếp nhận trong kỳ — thường ≤ Tổng cộng ở Học phí → Báo cáo thu tiền</span>
           </article>
           <article className="rounded-2xl border border-[#eee7ea] bg-[#fff7ea] px-4 py-3.5">
             <span className="text-xs font-medium text-[#a5813e]">Còn lại (lũy kế)</span>
