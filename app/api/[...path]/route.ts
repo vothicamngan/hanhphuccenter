@@ -1112,16 +1112,17 @@ async function admissionReport(access: CenterAccess, url: URL) {
     receivedDate: string;
     studentCode: string;
     studentName: string;
+    studentPhone: string;
     courseName: string;
     referrerName: string;
     status: string;
     paidAmount: unknown;
-    paidInPeriod: unknown;
     totalDue: unknown;
   }>(`SELECT a.id,
     DATE(a.created_at) AS receivedDate,
     s.code AS studentCode,
     s.full_name AS studentName,
+    COALESCE(s.phone,'') AS studentPhone,
     co.name AS courseName,
     COALESCE(ref.full_name,'Chưa ghi người tiếp nhận') AS referrerName,
     a.status,
@@ -1136,28 +1137,6 @@ async function admissionReport(access: CenterAccess, url: URL) {
       WHERE ${intakeTuitionScopeSql("tr")}
     ), 0) AS paidAmount,
     COALESCE((
-      SELECT SUM(
-        COALESCE(pay_line.amount, 0)
-        + IF(
-          COALESCE(pay_agg.pay_cnt, 0) = 0 AND tr.status = 'paid' AND tr.paid_at IS NOT NULL AND DATE(tr.paid_at) BETWEEN ? AND ?,
-          tr.final_amount,
-          0
-        )
-      )
-      FROM tuition_records tr
-      LEFT JOIN (
-        SELECT tuition_record_id, COUNT(*) AS pay_cnt, SUM(amount) AS pay_sum
-        FROM tuition_payments
-        GROUP BY tuition_record_id
-      ) pay_agg ON pay_agg.tuition_record_id = tr.id
-      LEFT JOIN tuition_payments pay_line ON pay_line.tuition_record_id = tr.id AND DATE(pay_line.paid_at) BETWEEN ? AND ?
-      WHERE ${intakeTuitionScopeSql("tr")}
-      AND (
-        pay_line.id IS NOT NULL
-        OR (COALESCE(pay_agg.pay_cnt, 0) = 0 AND tr.status = 'paid' AND tr.paid_at IS NOT NULL AND DATE(tr.paid_at) BETWEEN ? AND ?)
-      )
-    ), 0) AS paidInPeriod,
-    COALESCE((
       SELECT GREATEST(0, tr3.base_amount - tr3.discount_amount)
       FROM tuition_records tr3
       WHERE ${intakeTuitionScopeSql("tr3")}
@@ -1169,10 +1148,9 @@ async function admissionReport(access: CenterAccess, url: URL) {
   JOIN courses co ON co.id = a.course_id
   LEFT JOIN employees ref ON ref.id = a.referrer_employee_id
   WHERE DATE(a.created_at) BETWEEN ? AND ?
-  ORDER BY a.created_at DESC, a.id DESC`, [from, to, from, to, from, to, from, to]);
+  ORDER BY a.created_at DESC, a.id DESC`, [from, to]);
   const admissions = raw.map(item => {
     const paidAmount = revenueAmount(item.paidAmount);
-    const paidInPeriod = revenueAmount(item.paidInPeriod);
     const totalDue = revenueAmount(item.totalDue);
     const remainingAmount = Math.max(0, totalDue - paidAmount);
     return {
@@ -1180,11 +1158,11 @@ async function admissionReport(access: CenterAccess, url: URL) {
       receivedDate: String(item.receivedDate ?? "").slice(0, 10),
       studentCode: String(item.studentCode ?? ""),
       studentName: String(item.studentName ?? ""),
+      studentPhone: String(item.studentPhone ?? ""),
       courseName: String(item.courseName ?? ""),
       referrerName: String(item.referrerName ?? "Chưa ghi người tiếp nhận"),
       status: String(item.status ?? ""),
       paidAmount,
-      paidInPeriod,
       totalDue,
       remainingAmount,
     };
@@ -1193,10 +1171,10 @@ async function admissionReport(access: CenterAccess, url: URL) {
     (acc, row) => ({
       count: acc.count + 1,
       paidAmount: acc.paidAmount + row.paidAmount,
-      paidInPeriod: acc.paidInPeriod + row.paidInPeriod,
+      totalDue: acc.totalDue + row.totalDue,
       remainingAmount: acc.remainingAmount + row.remainingAmount,
     }),
-    { count: 0, paidAmount: 0, paidInPeriod: 0, remainingAmount: 0 },
+    { count: 0, paidAmount: 0, totalDue: 0, remainingAmount: 0 },
   );
   return json({ from, to, admissions, summary });
 }

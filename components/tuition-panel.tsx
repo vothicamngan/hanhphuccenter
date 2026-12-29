@@ -268,7 +268,7 @@ export default function TuitionPanel({userName,canUndoPaid=false,canManage=true,
           <p className="mt-1 max-w-xl text-xs text-[#96848d]">
             Lọc theo <strong>ngày thu tiền</strong> (dd/mm/yyyy) · <strong>Tổng cộng</strong> = mọi lần thu trong kỳ (mọi phiếu).
             Ba ô thẻ phía trên là <strong>toàn hệ thống</strong>, không theo ngày.
-            So với <strong>Báo cáo tiếp nhận</strong>: dùng cùng khoảng ngày; ô «Đã thu trong kỳ» ở tiếp nhận ≤ «Tổng cộng» ở đây (vì đây gồm cả thu không qua hồ sơ trong danh sách tiếp nhận).
+            <strong>Báo cáo tiếp nhận</strong> gộp đã thu theo từng hồ sơ (không lọc ngày thu); ở đây lọc theo ngày thu và mọi phiếu.
           </p>
         </div>
         <div className="flex flex-wrap items-end gap-2">
