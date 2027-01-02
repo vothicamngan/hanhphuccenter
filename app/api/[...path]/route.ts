@@ -12,13 +12,49 @@ const num = (value: unknown) => Number(value);
 const hasPermission = (access: CenterAccess, permission: PermissionKey) => access.role === "admin" || access.permissions.includes(permission);
 const weekdayLabels:Record<number,string>={1:"Thứ 2",2:"Thứ 3",3:"Thứ 4",4:"Thứ 5",5:"Thứ 6",6:"Thứ 7",7:"Chủ nhật"};
 
-function generateClassDates(startDate:string,weekdays:number[],count:number):string[] {
-  const date=new Date(`${startDate}T00:00:00Z`),dates:string[]=[];
-  for(let scanned=0;dates.length<count&&scanned<count*21+366;scanned++){
-    const isoWeekday=date.getUTCDay()||7;
-    const isoDate=date.toISOString().slice(0,10);
-    if(weekdays.includes(isoWeekday)&&!isVietnameseHoliday(isoDate))dates.push(isoDate);
-    date.setUTCDate(date.getUTCDate()+1);
+function nextClassWeekdayInSchedule(current: number, weekdays: number[]) {
+  const sorted = [...weekdays].sort((a, b) => a - b);
+  for (const day of sorted) if (day > current) return day;
+  return sorted[0];
+}
+
+function prevClassWeekdayInSchedule(current: number, weekdays: number[]) {
+  const sorted = [...weekdays].sort((a, b) => a - b);
+  for (let index = sorted.length - 1; index >= 0; index--) {
+    if (sorted[index] < current) return sorted[index];
+  }
+  return sorted[sorted.length - 1];
+}
+
+function calendarDaysBetweenWeekdays(fromWeekday: number, targetWeekday: number, direction: 1 | -1) {
+  if (direction === 1) {
+    if (targetWeekday > fromWeekday) return targetWeekday - fromWeekday;
+    return 7 - fromWeekday + targetWeekday;
+  }
+  if (targetWeekday < fromWeekday) return fromWeekday - targetWeekday;
+  return fromWeekday + 7 - targetWeekday;
+}
+
+function generateClassDates(startDate: string, weekdays: number[], count: number): string[] {
+  if (!weekdays.length || count < 1 || !validDate(startDate)) return [];
+  let cursor = startDate;
+  if (!weekdays.includes(isoWeekdayFromDate(cursor))) {
+    const date = new Date(`${cursor}T12:00:00Z`);
+    for (let scanned = 0; scanned < 366; scanned++) {
+      date.setUTCDate(date.getUTCDate() + 1);
+      const isoDate = date.toISOString().slice(0, 10);
+      if (weekdays.includes(isoWeekdayFromDate(isoDate)) && !isVietnameseHoliday(isoDate)) {
+        cursor = isoDate;
+        break;
+      }
+    }
+  }
+  const dates: string[] = [cursor];
+  while (dates.length < count) {
+    const next = shiftClassLessonDate(cursor, weekdays, 1);
+    if (next === cursor) break;
+    dates.push(next);
+    cursor = next;
   }
   return dates;
 }
@@ -42,13 +78,23 @@ function isClassLessonDay(isoDate: string, weekdays: number[]) {
   return isClassLessonWeekday(isoDate, weekdays) && !isVietnameseHoliday(isoDate);
 }
 
+/** Buổi kế tiếp trong lịch (T7 → CN cùng tuần), vẫn giữ CN dù trùng ngày lễ khi đó là buổi học ngay sau. */
 function shiftClassLessonDate(fromDate: string, weekdays: number[], direction: 1 | -1) {
-  const date = new Date(`${fromDate}T00:00:00Z`);
+  if (!weekdays.length) return fromDate;
+  const fromWeekday = isoWeekdayFromDate(fromDate);
+  const targetWeekday = direction === 1
+    ? nextClassWeekdayInSchedule(fromWeekday, weekdays)
+    : prevClassWeekdayInSchedule(fromWeekday, weekdays);
+  const expectedDays = calendarDaysBetweenWeekdays(fromWeekday, targetWeekday, direction);
+  const anchor = new Date(`${fromDate}T12:00:00Z`);
+  const date = new Date(anchor.getTime());
   for (let scanned = 0; scanned < 366; scanned++) {
     date.setUTCDate(date.getUTCDate() + direction);
     const isoDate = date.toISOString().slice(0, 10);
-    const isoWeekday = date.getUTCDay() || 7;
-    if (weekdays.includes(isoWeekday) && !isVietnameseHoliday(isoDate)) return isoDate;
+    if ((date.getUTCDay() || 7) !== targetWeekday) continue;
+    const actualDays = Math.round(Math.abs(date.getTime() - anchor.getTime()) / 86_400_000);
+    if (actualDays !== expectedDays) continue;
+    return isoDate;
   }
   return fromDate;
 }
