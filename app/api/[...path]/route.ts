@@ -27,10 +27,19 @@ function parseWeekdaysFromSchedule(schedule: string) {
   return [...new Set(Object.keys(weekdayLabels).map(Number).filter(day => schedule.includes(weekdayLabels[day])))].filter(day => day >= 1 && day <= 7).sort((a, b) => a - b);
 }
 
+function isoWeekdayFromDate(isoDate: string) {
+  const date = new Date(`${isoDate}T12:00:00Z`);
+  return date.getUTCDay() || 7;
+}
+
+/** Chỉ kiểm tra thứ trong tuần (Thứ 2…Chủ nhật) — dùng khi người dùng tự chọn ngày buổi học. */
+function isClassLessonWeekday(isoDate: string, weekdays: number[]) {
+  return weekdays.includes(isoWeekdayFromDate(isoDate));
+}
+
+/** Ngày hợp lệ khi sinh lịch tự động: đúng thứ học và không rơi vào ngày lễ. */
 function isClassLessonDay(isoDate: string, weekdays: number[]) {
-  const date = new Date(`${isoDate}T00:00:00Z`);
-  const isoWeekday = date.getUTCDay() || 7;
-  return weekdays.includes(isoWeekday) && !isVietnameseHoliday(isoDate);
+  return isClassLessonWeekday(isoDate, weekdays) && !isVietnameseHoliday(isoDate);
 }
 
 function shiftClassLessonDate(fromDate: string, weekdays: number[], direction: 1 | -1) {
@@ -803,7 +812,7 @@ async function classProgramApi(access: CenterAccess, method: string, body: Body,
     const existingSessions=await rows<{sessionNumber:number}>("SELECT session_number AS sessionNumber FROM class_program_sessions WHERE class_id=? ORDER BY session_number",[classId]);
     const sessionNumbers=[...new Set([...existingSessions.map(item => Number(item.sessionNumber)), sessionNumber])].sort((a, b) => a - b);
     const shouldReschedule=Boolean(lessonDate&&weekdays.length>=1&&sessionNumbers.length>=1);
-    if(shouldReschedule&&!isClassLessonDay(lessonDate!,weekdays)) {
+    if (shouldReschedule && !isClassLessonWeekday(lessonDate!, weekdays)) {
       return fail(`Ngày học phải rơi vào ${weekdays.map(day => weekdayLabels[day]).join(", ")} theo lịch lớp.`);
     }
   const saveSession=async(connection: Awaited<ReturnType<import("mysql2/promise").Pool["getConnection"]>>)=>{
